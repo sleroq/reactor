@@ -20,7 +20,9 @@ jobs:
 
       - name: Build Reactor
         id: build
-        run: echo "path=$(nix build .#packages.x86_64-linux.reactor --no-link --print-out-paths)" >> "$GITHUB_OUTPUT"
+        run: |
+          path=$(nix build .#packages.x86_64-linux.reactor --no-link --print-out-paths)
+          printf 'path=%s\n' "$path" >> "$GITHUB_OUTPUT"
 
       - name: Log in to Attic
         env:
