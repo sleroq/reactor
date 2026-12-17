@@ -6,33 +6,46 @@
     flake-utils.url = "github:numtide/flake-utils";
   };
 
-  outputs = { self, nixpkgs, flake-utils }:
+  outputs =
+    {
+      self,
+      nixpkgs,
+      flake-utils,
+    }:
     let
-      buildReactor = pkgs: pkgs.buildGoModule rec {
-        pname = "reactor";
-        version = "0.1.0";
+      buildReactor =
+        pkgs:
+        pkgs.buildGoModule rec {
+          pname = "reactor";
+          version = "0.1.0";
 
-        src = ./.;
+          src = ./.;
 
-        vendorHash = "sha256-cTvhOdGfvyRRhl5bP31p1OcXnYpcofo9NfwDdfk19Ls=";
+          vendorHash = "sha256-PQ5H8vvEpTYwcZxViKr0ru0D/c+JzXsZG6PU8vscepA=";
 
-        subPackages = [ "src" ];
+          subPackages = [ "src" ];
 
-        postInstall = ''
-          mv $out/bin/src $out/bin/reactor
-        '';
+          postInstall = ''
+            mv $out/bin/src $out/bin/reactor
+          '';
 
-        meta = with pkgs.lib; {
-          description = "A Telegram Bot for monitoring and forwarding messages";
-          homepage = "https://github.com/sleroq/reactor";
-          license = licenses.gpl3Only;
-          maintainers = [ ];
-          platforms = platforms.unix;
+          meta = with pkgs.lib; {
+            description = "A Telegram Bot for monitoring and forwarding messages";
+            homepage = "https://github.com/sleroq/reactor";
+            license = licenses.gpl3Only;
+            maintainers = [ ];
+            platforms = platforms.unix;
+          };
         };
-      };
     in
     {
-      nixosModules.reactor = { config, lib, pkgs, ... }:
+      nixosModules.reactor =
+        {
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
         with lib;
         let
           cfg = config.services.reactor;
@@ -110,7 +123,8 @@
                 ProtectKernelTunables = true;
                 ProtectKernelModules = true;
                 ProtectControlGroups = true;
-              } // lib.optionalAttrs (cfg.environmentFile != null) {
+              }
+              // lib.optionalAttrs (cfg.environmentFile != null) {
                 EnvironmentFile = cfg.environmentFile;
               };
 
@@ -122,7 +136,9 @@
         };
 
       nixosModules.default = self.nixosModules.reactor;
-    } // flake-utils.lib.eachDefaultSystem (system:
+    }
+    // flake-utils.lib.eachDefaultSystem (
+      system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
         reactor = buildReactor pkgs;
@@ -133,7 +149,7 @@
 
         devShells.default = pkgs.mkShell {
           buildInputs = with pkgs; [
-            go_1_26
+            go_1_27
             gopls
             gotools
             go-tools
@@ -149,8 +165,8 @@
             echo "Go version: $(go version)"
             echo ""
             echo "Available commands:"
-            echo "  go run src/main.go  - Run the bot"
-            echo "  go build src/main.go - Build the bot"
+            echo "  go run ./src       - Run the bot"
+            echo "  go build -o reactor ./src - Build the bot"
             echo "  go test ./...       - Run tests"
             echo ""
             echo "Don't forget to set up your environment variables"
@@ -165,5 +181,6 @@
         };
 
         formatter = pkgs.nixpkgs-fmt;
-      });
+      }
+    );
 }

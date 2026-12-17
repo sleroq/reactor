@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"golang.org/x/sync/errgroup"
 	"log"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Netflix/go-env"
@@ -22,7 +25,6 @@ import (
 	"github.com/gotd/log/logzap"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth/qrlogin"
-	"github.com/gotd/td/telegram/message/peer"
 	"github.com/gotd/td/telegram/updates"
 	"github.com/gotd/td/tg"
 	_ "github.com/mattn/go-sqlite3"
@@ -99,7 +101,8 @@ type Environment struct {
 		Narrow int `env:"REACTOR_NARROW_RANGE,default=1"`
 	}
 
-	Recover bool `env:"REACTOR_RECOVER,default=true"`
+	HealthAddr string `env:"REACTOR_HEALTH_ADDR"`
+	Recover    bool   `env:"REACTOR_RECOVER,default=true"`
 }
 
 type Options struct {
@@ -141,10 +144,7 @@ type TelegramRuntime struct {
 }
 
 func (r *TelegramRuntime) Close() error {
-	return errors.Join(
-		errors.Wrap(r.updatesDB.Close(), "close updates storage"),
-		errors.Wrap(r.peersDB.Close(), "close peer storage"),
-	)
+	return errors.Join(r.updatesDB.Close(), r.peersDB.Close())
 }
 
 func prepareTelegramRuntime(
@@ -154,6 +154,7 @@ func prepareTelegramRuntime(
 	logger *zap.SugaredLogger,
 	lg *zap.Logger,
 	dispatcher tg.UpdateDispatcher,
+	policy updates.Config,
 ) (*TelegramRuntime, error) {
 	sessionStorage := &telegram.FileSessionStorage{
 		Path: filepath.Join(sessionDir, "session.json"),
@@ -167,20 +168,20 @@ func prepareTelegramRuntime(
 
 	updateHandler := storage.UpdateHook(dispatcher, peerDB)
 
-	boltdb, err := bbolt.Open(filepath.Join(sessionDir, "updates.bolt.db"), 0666, nil)
+	boltdb, err := bbolt.Open(filepath.Join(sessionDir, "updates.bolt.db"), 0600, &bbolt.Options{Timeout: 10 * time.Second})
 	if err != nil {
 		return nil, errors.Join(
 			errors.Wrap(err, "create bolt storage"),
-			errors.Wrap(cacheDB.Close(), "close peer storage"),
+			cacheDB.Close(),
 		)
 	}
-	updatesRecovery := updates.New(updates.Config{
-		Handler: updateHandler,
-		Logger:  logzap.New(lg.Named("updates.recovery")),
-		Storage: boltstor.NewStateStorage(boltdb),
-	})
+	policy.Handler = updateHandler
+	policy.Logger = logzap.New(lg.Named("updates.recovery"))
+	policy.Storage = boltstor.NewStateStorage(boltdb)
+	policy.AccessHasher = boltstor.NewAccessHasher(boltdb)
+	updatesRecovery := updates.New(policy)
 
-	waiter := floodwait.NewWaiter().WithCallback(func(ctx context.Context, wait floodwait.FloodWait) {
+	waiter := floodwait.NewWaiter().WithServerErrorRetries(2).WithAdaptivePacing(time.Second, 30*time.Second).WithCallback(func(ctx context.Context, wait floodwait.FloodWait) {
 		lg.Warn("Flood wait", zap.Duration("wait", wait.Duration))
 		logger.Warn("Flood wait", zap.Duration("wait", wait.Duration))
 	})
@@ -197,7 +198,6 @@ func prepareTelegramRuntime(
 
 	client := telegram.NewClient(appID, appHash, clientOptions)
 	api := client.API()
-	_ = storage.NewResolverCache(peer.Plain(api), peerDB)
 
 	return &TelegramRuntime{
 		client:          client,
@@ -242,24 +242,49 @@ func run(ctx context.Context, options Options, logger *zap.SugaredLogger) (err e
 		}
 	}()
 
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	state := &health{started: time.Now(), chats: make(map[int64]chatProgress), requireHistory: options.Env.Recover}
+	for _, source := range options.ChatsToMonitor {
+		state.chats[source.ChannelID] = chatProgress{}
+	}
+	gaps := make(chan struct{}, 1)
+	signalGap := func() {
+		select {
+		case gaps <- struct{}{}:
+		default:
+		}
+	}
+	channelGap := func(id int64) {
+		if monitorsChannel(options.ChatsToMonitor, id) {
+			logger.Warnw("reconciling channel gap", "chat", id)
+			signalGap()
+		}
+	}
+	policy := updates.Config{
+		StopOnApplyError:                true,
+		MaxChannelDifferenceConcurrency: 2,
+		OnChannelGap:                    func(gap updates.ChannelGap) { channelGap(gap.ChannelID) },
+		OnTooLong:                       signalGap,
+		OnLoadChannelStateFailed:        channelGap,
+		OnChannelInaccessible: func(id int64) {
+			if monitorsChannel(options.ChatsToMonitor, id) {
+				cancel(errors.Errorf("lost access to monitored chat %d", id))
+			}
+		},
+	}
 	userDispatcher := tg.NewUpdateDispatcher()
-	userRuntime, err := prepareTelegramRuntime(
-		options.Env.AppID,
-		options.Env.AppHash,
-		userSessionDir,
-		logger,
-		userInternalLogger,
-		userDispatcher,
-	)
+	userRuntime, err := prepareTelegramRuntime(options.Env.AppID, options.Env.AppHash, userSessionDir,
+		logger, userInternalLogger, userDispatcher, policy)
 	if err != nil {
 		return errors.Wrap(err, "preparing userbot runtime")
 	}
 	defer func() {
-		err = errors.Join(err, errors.Wrap(userRuntime.Close(), "close userbot runtime"))
+		err = errors.Join(err, userRuntime.Close())
 	}()
 	userRuntime.loggedIn = qrlogin.OnLoginToken(userDispatcher)
 
-	userBot := botWrapper.New(ctx, userRuntime.api)
+	userBot := botWrapper.New(runCtx, userRuntime.api)
 	watcherOptions := monitor.Options{
 		Thresholds:             monitor.Thresholds(options.Env.Thresholds),
 		ThresholdHistoryWindow: time.Duration(options.Env.ThresholdHistoryDays) * 24 * time.Hour,
@@ -270,15 +295,18 @@ func run(ctx context.Context, options Options, logger *zap.SugaredLogger) (err e
 			Destinations: options.DestChannels,
 		},
 		NoQuoteWhitelist: options.NoQuoteWhitelist,
+		Recover:          options.Env.Recover,
+		NarrowFrequency:  time.Duration(options.Env.CheckFrequency.Narrow) * time.Minute,
+		WideFrequency:    time.Duration(options.Env.CheckFrequency.Wide) * time.Minute,
+		NarrowRange:      time.Duration(options.Env.CheckRange.Narrow) * time.Hour,
+		WideRange:        time.Duration(options.Env.CheckRange.Wide) * time.Hour,
 	}
 	watcher := monitor.New(watcherOptions, botDB, userBot, logger)
 
-	userDispatcher.OnNewChannelMessage(func(ctx context.Context, _ tg.Entities, u *tg.UpdateNewChannelMessage) error {
-		handlerCtx := HandlerContext{ctx: ctx, u: u, peerDB: userRuntime.peerDB, botDB: botDB, watcher: watcher}
-		childLogger := logger.Named("channel_message_handler")
-		err := ChannelMessageHandler(handlerCtx, options, childLogger)
+	userDispatcher.OnNewChannelMessage(func(_ context.Context, _ tg.Entities, u *tg.UpdateNewChannelMessage) error {
+		err := ChannelMessageHandler(u.Message, options.ChatsToMonitor, botDB)
 		if err != nil {
-			logger.Errorw("Error in channel message handler", "error", err)
+			cancel(errors.Wrap(err, "store live message"))
 		}
 		return err
 	})
@@ -291,51 +319,50 @@ func run(ctx context.Context, options Options, logger *zap.SugaredLogger) (err e
 		logger,
 		commandInternalLogger,
 		commandDispatcher,
+		updates.Config{},
 	)
 	if err != nil {
 		return errors.Wrap(err, "preparing command bot runtime")
 	}
 	defer func() {
-		err = errors.Join(err, errors.Wrap(commandRuntime.Close(), "close command bot runtime"))
+		err = errors.Join(err, commandRuntime.Close())
 	}()
 
-	commandBot := botWrapper.New(ctx, commandRuntime.api)
+	commandBot := botWrapper.New(runCtx, commandRuntime.api)
 
-	errChan := make(chan error, 2)
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	go func() {
-		errChan <- runMonitoringClient(runCtx, userRuntime, watcher, options, userInternalLogger, logger)
-	}()
-
-	go func() {
-		errChan <- runCommandClient(runCtx, commandRuntime, commandDispatcher, watcher, commandBot, options, commandInternalLogger, logger)
-	}()
-
-	var firstErr error
-	for range 2 {
-		runErr := <-errChan
-		if runErr != nil && firstErr == nil {
-			firstErr = runErr
-			cancel()
-		}
+	var group errgroup.Group
+	start := func(name string, work func() error) {
+		group.Go(func() error {
+			runErr := work()
+			if runCtx.Err() == nil {
+				if runErr == nil {
+					runErr = errors.New("unexpected exit")
+				}
+				cancel(errors.Wrap(runErr, name))
+			}
+			return runErr
+		})
 	}
-
-	if errors.Is(firstErr, context.Canceled) && ctx.Err() == context.Canceled {
+	start("watchdog", func() error { return state.watch(runCtx) })
+	if options.Env.HealthAddr != "" {
+		start("health listener", func() error { return state.serve(runCtx, options.Env.HealthAddr) })
+	}
+	start("monitoring client", func() error {
+		return runMonitoringClient(runCtx, userRuntime, watcher, options, userInternalLogger, logger, botDB, gaps, state)
+	})
+	start("command client", func() error {
+		return runCommandClient(runCtx, commandRuntime, commandDispatcher, watcher, commandBot,
+			options, commandInternalLogger, logger, state)
+	})
+	_ = group.Wait()
+	cause := context.Cause(runCtx)
+	if errors.Is(cause, context.Canceled) && ctx.Err() != nil {
 		return nil
 	}
-	return firstErr
+	return cause
 }
 
-func runMonitoringClient(
-	ctx context.Context,
-	runtime *TelegramRuntime,
-	watcher *monitor.Monitor,
-	options Options,
-	lg *zap.Logger,
-	logger *zap.SugaredLogger,
-) error {
+func runMonitoringClient(ctx context.Context, runtime *TelegramRuntime, watcher *monitor.Monitor, options Options, lg *zap.Logger, logger *zap.SugaredLogger, database *sql.DB, gaps <-chan struct{}, state *health) error {
 	return runtime.waiter.Run(ctx, func(ctx context.Context) error {
 		if err := runtime.client.Run(ctx, func(ctx context.Context) error {
 			if err := authViaQR(ctx, runtime.client, runtime.loggedIn, options.Env.TwoFactorPassword, logger); err != nil {
@@ -360,27 +387,47 @@ func runMonitoringClient(
 				zap.Int64("id", self.ID),
 			)
 
-			if options.Env.Recover {
-				err = watcher.RecoverSync()
-				if err != nil {
-					return errors.Wrap(err, "recovering missed messages")
-				}
+			if err := prepareSources(ctx, runtime, database, options.ChatsToMonitor, self.ID); err != nil {
+				return errors.Wrap(err, "resolve watched channels")
 			}
-
-			startMonitoring(ctx, watcher, options)
-
-			return runtime.updatesRecovery.Run(ctx, runtime.api, self.ID, updates.AuthOptions{
-				IsBot: self.Bot,
-				OnStart: func(ctx context.Context) {
-					logger.Info("Update recovery initialized and started, listening for events")
-				},
-			})
+			runUpdates := func(ctx context.Context, started func(context.Context)) error {
+				return runtime.updatesRecovery.Run(ctx, runtime.api, self.ID, updates.AuthOptions{IsBot: self.Bot, OnStart: started})
+			}
+			return runLiveRecovery(ctx, func(ctx context.Context) error {
+				progress := monitor.Progress{Rating: state.progress, History: state.history}
+				return watcher.Run(ctx, runtime.api, gaps, progress)
+			}, runUpdates)
 		}); err != nil {
 			return errors.Wrap(err, "running monitoring client")
 		}
 
 		return nil
 	})
+}
+
+func runLiveRecovery(ctx context.Context, monitor func(context.Context) error, updates func(context.Context, func(context.Context)) error) error {
+	group, ctx := errgroup.WithContext(ctx)
+	ready := make(chan struct{})
+	group.Go(func() error {
+		err := updates(ctx, func(context.Context) { close(ready) })
+		if err == nil && ctx.Err() == nil {
+			return errors.New("update manager stopped")
+		}
+		return err
+	})
+	group.Go(func() error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ready:
+		}
+		err := monitor(ctx)
+		if err == nil && ctx.Err() == nil {
+			return errors.New("monitor stopped")
+		}
+		return err
+	})
+	return group.Wait()
 }
 
 func runCommandClient(
@@ -392,6 +439,7 @@ func runCommandClient(
 	options Options,
 	lg *zap.Logger,
 	logger *zap.SugaredLogger,
+	state *health,
 ) error {
 	return runtime.waiter.Run(ctx, func(ctx context.Context) error {
 		if err := runtime.client.Run(ctx, func(ctx context.Context) error {
@@ -433,12 +481,8 @@ func runCommandClient(
 			logger.Infow("Command bot connected", "username", self.Username, "id", self.ID)
 			registerCommandHandlers(dispatcher, runtime.peerDB, watcher, commandBot, self.Username, options, logger)
 
-			return runtime.updatesRecovery.Run(ctx, runtime.api, self.ID, updates.AuthOptions{
-				IsBot: true,
-				OnStart: func(ctx context.Context) {
-					logger.Info("Command bot update recovery initialized and started")
-				},
-			})
+			auth := updates.AuthOptions{IsBot: true, OnStart: func(context.Context) { state.commandStarted() }}
+			return runtime.updatesRecovery.Run(ctx, runtime.api, self.ID, auth)
 		}); err != nil {
 			return errors.Wrap(err, "running command bot client")
 		}
@@ -496,18 +540,6 @@ func commandBotID(token string) (int64, error) {
 	return botID, nil
 }
 
-func startMonitoring(ctx context.Context, watcher *monitor.Monitor, options Options) {
-	// Start monitoring wide range
-	wideFrequency := time.Duration(options.Env.CheckFrequency.Wide) * time.Minute
-	wideRange := time.Duration(options.Env.CheckRange.Wide) * time.Hour
-	watcher.WatchSync(ctx, wideFrequency, wideRange)
-
-	// Start monitoring narrow range
-	narrowFrequency := time.Duration(options.Env.CheckFrequency.Narrow) * time.Minute
-	narrowRange := time.Duration(options.Env.CheckRange.Narrow) * time.Hour
-	watcher.WatchSync(ctx, narrowFrequency, narrowRange)
-}
-
 func prepareOptions() (options Options, err error) {
 	var environment Environment
 	_, err = env.UnmarshalFromEnviron(&environment)
@@ -541,7 +573,19 @@ func prepareOptions() (options Options, err error) {
 		return options, errors.New("target forwards per day must be positive")
 	}
 
+	if len(environment.WatchedChatIDs) == 0 || len(environment.DestChannelIDs) == 0 {
+		return options, errors.New("source and destination channels required")
+	}
+	if environment.CheckFrequency.Narrow <= 0 || environment.CheckFrequency.Wide <= 0 || environment.CheckRange.Narrow <= 0 || environment.CheckRange.Wide < environment.CheckRange.Narrow {
+		return options, errors.New("invalid monitoring frequency or range")
+	}
 	for _, chatID := range environment.WatchedChatIDs {
+		if chatID < -1000000000000 {
+			chatID = -1000000000000 - chatID
+		}
+		if chatID <= 0 || monitorsChannel(options.ChatsToMonitor, chatID) {
+			return options, errors.Errorf("expected unique positive Telegram channel ID, got %d", chatID)
+		}
 		channel := tg.InputPeerChannel{
 			ChannelID: chatID,
 		}
@@ -593,7 +637,7 @@ func main() {
 		logger.Fatal(err)
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
 	if err := run(ctx, options, logger); err != nil {

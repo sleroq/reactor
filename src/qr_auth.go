@@ -106,6 +106,11 @@ func authViaQR(
 		return nil
 	}
 
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+	}
 	logger.Info("Signing in with QR code")
 	_, err = client.QR().Auth(ctx, loggedIn, func(ctx context.Context, token qrlogin.Token) error {
 		fmt.Print("\033[H\033[2J")

@@ -1,24 +1,232 @@
 package monitor
 
 import (
+	"context"
+	"database/sql"
 	"slices"
 	"testing"
+	"time"
+
+	"github.com/go-faster/errors"
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/tg"
+	"github.com/sleroq/reactor/src/db"
+	"go.uber.org/zap"
 )
 
-func TestMessageIDBatches(t *testing.T) {
-	got := messageIDBatches([2]int{597560, 597660})
-	if len(got) != 2 {
-		t.Fatalf("messageIDBatches() returned %d batches, want 2", len(got))
+type historyClient struct {
+	telegramClient
+	page []tg.MessageClass
+	sent []int
+	fail int
+}
+
+func (c *historyClient) GetHistory(db.Chat, db.HistoryPage) ([]tg.MessageClass, error) {
+	return c.page, nil
+}
+func (c *historyClient) GetMessagesReactions(_ db.Chat, messages []db.Message) ([]*tg.UpdateMessageReactions, error) {
+	var updates []*tg.UpdateMessageReactions
+	for _, msg := range messages {
+		updates = append(updates, &tg.UpdateMessageReactions{MsgID: msg.ID, Reactions: tg.MessageReactions{
+			Results: []tg.ReactionCount{{Count: 1}}, RecentReactions: []tg.MessagePeerReaction{{PeerID: &tg.PeerUser{UserID: 10}, Reaction: &tg.ReactionEmoji{Emoticon: "👍"}}},
+		}})
+	}
+	return updates, nil
+}
+func (c *historyClient) GetCustomEmoji([]int64) (map[int64]string, error) { return nil, nil }
+func (c *historyClient) GetMessageText(_ tg.InputChannel, id int) (string, error) {
+	if id == c.fail {
+		return "", errors.New("temporary error")
+	}
+	if id == 3 {
+		return "мяу", nil
+	}
+	return "", nil
+}
+func (c *historyClient) ForwardMessages(_ db.Chat, _ tg.InputPeerClass, messages []db.Message, _ []int64, _ bool) error {
+	c.sent = append(c.sent, messages[0].ID)
+	return nil
+}
+func testMessage(id int, age time.Duration) *tg.Message {
+	return &tg.Message{
+		ID: id, Date: int(time.Now().Add(-age).Unix()),
+		PeerID: &tg.PeerChannel{ChannelID: 10}, FromID: &tg.PeerUser{UserID: 1}}
+}
+func newWatcher(t *testing.T, client telegramClient) *Monitor {
+	t.Helper()
+	database, err := db.SetupDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if err := db.SaveChat(&tg.Channel{ID: 10, AccessHash: 1}, database); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{
+		Chats:   Chats{Sources: []tg.InputPeerChannel{{ChannelID: 10}}, Destinations: []tg.InputPeerClass{&tg.InputPeerChannel{ChannelID: 20}}},
+		Recover: true, NarrowRange: time.Hour, WideRange: 72 * time.Hour,
+		NarrowFrequency: 10 * time.Minute, WideFrequency: 3 * time.Hour,
+	}
+	return New(opts, database, client, zap.NewNop().Sugar())
+}
+
+func TestTailAndBackfillResumeIndependently(t *testing.T) {
+	t.Chdir(t.TempDir())
+	chat := db.Chat{ID: 10}
+	client := &historyClient{page: []tg.MessageClass{testMessage(10000, time.Minute), testMessage(9999, time.Minute)}}
+	m := newWatcher(t, client)
+	if _, err := db.SaveMessage(testMessage(1, time.Hour), 10, m.db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.InitHistory(m.db, 10, time.Now().Add(-72*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.reconcile(chat, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.db.Close(); err != nil {
+		t.Fatal(err)
 	}
 
-	wantFirst := make([]int, 100)
-	for i := range wantFirst {
-		wantFirst[i] = 597560 + i
+	m = newWatcher(t, client)
+	client.page = []tg.MessageClass{testMessage(10001, time.Second)}
+	if err := m.reconcile(chat, false); err != nil {
+		t.Fatal(err)
 	}
-	if !slices.Equal(got[0], wantFirst) {
-		t.Errorf("first batch = %v, want %v", got[0], wantFirst)
+	p, err := db.NextPage(m.db, 10, true)
+	if err != nil || p.Before != 9999 {
+		t.Fatalf("lost older page: %+v %v", p, err)
 	}
-	if wantLast := []int{597660}; !slices.Equal(got[1], wantLast) {
-		t.Errorf("last batch = %v, want %v", got[1], wantLast)
+	client.page = []tg.MessageClass{testMessage(9999, time.Hour)}
+	if err := m.reconcile(chat, true); err == nil {
+		t.Fatal("accepted non-advancing page")
+	}
+	client.page = []tg.MessageClass{&tg.MessageService{ID: 9998}, &tg.MessageEmpty{ID: 9997}, testMessage(9996, time.Hour)}
+	if err := m.reconcile(chat, true); err != nil {
+		t.Fatal(err)
+	}
+	client.page = nil
+	if err := m.reconcile(chat, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NextPage(m.db, 10, true); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("expected completed historical scan")
+	}
+	for _, id := range []int{1, 9996, 9999, 10000, 10001} {
+		if _, err := db.GetMessage(m.db, 10, id); err != nil {
+			t.Fatal(id, err)
+		}
+	}
+}
+
+func TestRatingFailureAndEditDoNotSkipRestOfBatch(t *testing.T) {
+	t.Chdir(t.TempDir())
+	client := &historyClient{fail: 4}
+	m := newWatcher(t, client)
+	chat := db.Chat{ID: 10}
+	for id := 1; id <= 5; id++ {
+		age := time.Minute
+		if id == 1 {
+			age = 90 * time.Hour
+		}
+		if _, err := db.SaveMessage(testMessage(id, age), 10, m.db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.InitHistory(m.db, 10, time.Now().Add(-m.options.WideRange)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateForwarded(m.db, 10, 5); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.db.Exec(`UPDATE rating_queue SET due=0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.rateDue(t.Context(), chat, true); err == nil {
+		t.Fatal("lost rating failure")
+	}
+	if !slices.Equal(client.sent, []int{2}) {
+		t.Fatalf("sent %v", client.sent)
+	}
+	if err := m.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	client.fail = 0
+	m = newWatcher(t, client)
+	if err := m.rateDue(t.Context(), chat, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.rateDue(t.Context(), chat, false); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(client.sent, []int{2, 4}) {
+		t.Fatalf("sent %v", client.sent)
+	}
+	var held int
+	if err := m.db.QueryRow(`SELECT messageId FROM held_posts`).Scan(&held); err != nil || held != 1 {
+		t.Fatalf("held %d %v", held, err)
+	}
+}
+
+func TestPersistentFailureEscalatesPerChat(t *testing.T) {
+	m := Monitor{logger: zap.NewNop().Sugar()}
+	failures := make(map[int64]int)
+	failure := errors.New("no access")
+	for range 3 {
+		if err := m.checkFailure(10, "history", failures, failure); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.checkFailure(20, "history", failures, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.checkFailure(10, "history", failures, failure); !errors.Is(err, failure) {
+		t.Fatalf("did not surface persistent error: %v", err)
+	}
+}
+
+type canceledRecoveryRPC struct{ started chan struct{} }
+
+func (rpc canceledRecoveryRPC) Invoke(ctx context.Context, _ bin.Encoder, _ bin.Decoder) error {
+	close(rpc.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestRecoveryCancelsInFlightTelegramCall(t *testing.T) {
+	t.Chdir(t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rpc := canceledRecoveryRPC{started: make(chan struct{})}
+	client := tg.NewClient(rpc)
+	m := newWatcher(t, nil)
+	finished := make(chan error, 1)
+	ratings := make(chan struct{}, 1)
+	progress := Progress{Rating: func(int64, time.Duration) {
+		select {
+		case ratings <- struct{}{}:
+		default:
+		}
+	}, History: func(int64) {}}
+	go func() { finished <- m.Run(ctx, client, nil, progress) }()
+	select {
+	case <-rpc.started:
+	case <-time.After(time.Second):
+		t.Fatal("no request")
+	}
+	select {
+	case <-ratings:
+	case <-time.After(time.Second):
+		t.Fatal("ratings blocked by history request")
+	}
+	cancel()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ignored cancellation")
 	}
 }

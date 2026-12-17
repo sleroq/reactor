@@ -2,25 +2,20 @@ package bot
 
 import (
 	"fmt"
-	"time"
 
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 	"github.com/sleroq/reactor/src/db"
-	"go.uber.org/zap"
 )
 
-func part[T any](slice []T, length int) ([]T, []T) {
-	if length > len(slice) {
-		length = len(slice)
+func (b *Bot) GetMessagesReactions(chat db.Chat, batch []db.Message) ([]*tg.UpdateMessageReactions, error) {
+	messages := make([]int, 0, len(batch))
+	for _, msg := range batch {
+		messages = append(messages, msg.ID)
 	}
-	return slice[:length], slice[length:]
-}
-
-func (b *Bot) getReactions(chatID, accessHash int64, messages []int) ([]*tg.UpdateMessageReactions, error) {
 	update, err := b.api.MessagesGetMessagesReactions(b.ctx, &tg.MessagesGetMessagesReactionsRequest{
-		Peer: &tg.InputPeerChannel{ChannelID: chatID, AccessHash: accessHash},
+		Peer: &tg.InputPeerChannel{ChannelID: chat.ID, AccessHash: chat.AccessHash},
 		ID:   messages,
 	})
 	if err != nil {
@@ -43,47 +38,44 @@ func (b *Bot) getReactions(chatID, accessHash int64, messages []int) ([]*tg.Upda
 	return reactionUpdates, nil
 }
 
-func (b *Bot) GetMessagesReactions(chat db.Chat, messages []db.Message, delay time.Duration, logger *zap.SugaredLogger) ([]*tg.UpdateMessageReactions, error) {
-	var reactions []*tg.UpdateMessageReactions
-	for len(messages) > 0 {
-		var batch []db.Message
-		batch, messages = part(messages, 90)
-		messageIDs := make([]int, 0, len(batch))
-		for _, msg := range batch {
-			messageIDs = append(messageIDs, msg.ID)
-		}
-
-		logger.Debugln("requesting reactions for messages", len(messageIDs), "messages")
-		someReactions, err := b.getReactions(chat.ID, chat.AccessHash, messageIDs)
-		if err != nil {
-			return nil, errors.Wrap(err, "getting reactions")
-		}
-		reactions = append(reactions, someReactions...)
-
-		if len(messages) > 0 {
-			logger.Debugw("waiting for next request", "delay", delay)
-			select {
-			case <-b.ctx.Done():
-				return nil, b.ctx.Err()
-			case <-time.After(delay):
-			}
-		}
+func (b *Bot) GetReactionsList(msg db.Message, accessHash int64) (*tg.MessagesMessageReactionsList, error) {
+	request := &tg.MessagesGetMessageReactionsListRequest{
+		Peer: &tg.InputPeerChannel{ChannelID: msg.ChatID, AccessHash: accessHash},
+		ID:   msg.ID, Limit: 100,
 	}
-	return reactions, nil
+	var result tg.MessagesMessageReactionsList
+	seen := make(map[string]bool)
+	for {
+		page, err := b.api.MessagesGetMessageReactionsList(b.ctx, request)
+		if err != nil {
+			return nil, singleMessageError(msg.ID, err)
+		}
+		if request.Offset == "" {
+			result.Count = page.Count
+		}
+		if page.Count != result.Count {
+			return nil, fmt.Errorf("reaction count changed for message %d during pagination", msg.ID)
+		}
+		result.Reactions = append(result.Reactions, page.Reactions...)
+		result.Users = append(result.Users, page.Users...)
+		result.Chats = append(result.Chats, page.Chats...)
+		if page.NextOffset == "" {
+			if len(result.Reactions) != result.Count {
+				return nil, fmt.Errorf("message %d: got %d of %d reactions", msg.ID, len(result.Reactions), result.Count)
+			}
+			return &result, nil
+		}
+		if seen[page.NextOffset] || len(page.Reactions) == 0 || len(result.Reactions) > result.Count {
+			return nil, fmt.Errorf("invalid reaction pagination for message %d", msg.ID)
+		}
+		seen[page.NextOffset] = true
+		request.SetOffset(page.NextOffset)
+	}
 }
 
-// GetReactionsList returns at most 100 reactions for a message.
-func (b *Bot) GetReactionsList(msg db.Message, accessHash int64) (*tg.MessagesMessageReactionsList, error) {
-	reactionsList, err := b.api.MessagesGetMessageReactionsList(b.ctx, &tg.MessagesGetMessageReactionsListRequest{
-		Flags: 0,
-		Peer:  &tg.InputPeerChannel{ChannelID: msg.ChatID, AccessHash: accessHash},
-		ID:    msg.ID, Reaction: nil, Offset: "", Limit: 100,
-	})
-	if err != nil {
-		if tgerr.IsCode(err, 400) {
-			return &tg.MessagesMessageReactionsList{}, nil
-		}
-		return nil, err
+func singleMessageError(id int, err error) error {
+	if tgerr.IsCode(err, 400) && (tg.IsMsgIDInvalid(err) || tg.IsMessageIDInvalid(err)) {
+		return fmt.Errorf("message %d: %w: %w", id, db.ErrMessageGone, err)
 	}
-	return reactionsList, nil
+	return errors.Wrapf(err, "fetching message %d", id)
 }

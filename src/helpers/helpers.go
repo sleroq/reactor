@@ -2,13 +2,11 @@ package helpers
 
 import (
 	"fmt"
-	"reflect"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/go-faster/errors"
-	"github.com/gotd/td/tdp"
 	"github.com/gotd/td/tg"
 	"github.com/sleroq/reactor/src/db"
 )
@@ -253,12 +251,9 @@ func AsReactions(tgReactions []tg.MessagePeerReaction, customEmoji map[int64]str
 	var reactions []db.Reaction
 	for _, tgReaction := range tgReactions {
 		sentDate := time.Unix(int64(tgReaction.Date), 0)
-		var userID int64
-		switch p := tgReaction.PeerID.(type) {
-		case *tg.PeerUser:
-			userID = p.UserID
-		default:
-			return nil, fmt.Errorf(`unexpected peer type: "%s"`, p)
+		userID, err := db.SignedPeerID(tgReaction.PeerID)
+		if err != nil {
+			return nil, errors.Wrap(err, "identifying reacting peer")
 		}
 
 		var emoticon string
@@ -289,20 +284,4 @@ func AsReactions(tgReactions []tg.MessagePeerReaction, customEmoji map[int64]str
 	}
 
 	return reactions, nil
-}
-
-func FormatObject(input any) string {
-	o, ok := input.(tdp.Object)
-	if !ok {
-		// Handle tg.*Box values.
-		rv := reflect.Indirect(reflect.ValueOf(input))
-		for _, field := range rv.Fields() {
-			if v, ok := reflect.TypeAssert[tdp.Object](field); ok {
-				return FormatObject(v)
-			}
-		}
-
-		return fmt.Sprintf("%T (not object)", input)
-	}
-	return tdp.Format(o)
 }

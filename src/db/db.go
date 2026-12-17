@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -15,19 +14,31 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 )
 
-func SaveMessage(msg *tg.Message, chatID int64, db *sql.DB) (Message, error) {
+var ErrMessageGone = errors.New("telegram message no longer exists")
+
+func SignedPeerID(peer tg.PeerClass) (int64, error) {
+	switch p := peer.(type) {
+	case *tg.PeerUser:
+		return p.UserID, nil
+	case *tg.PeerChannel:
+		return -p.ChannelID, nil
+	case *tg.PeerChat:
+		return -p.ChatID, nil
+	default:
+		return 0, fmt.Errorf("unexpected peer type: %T", peer)
+	}
+}
+
+func telegramMessage(msg *tg.Message, chatID int64) (Message, error) {
 	sentDate := time.Unix(int64(msg.Date), 0)
 
-	var userId int64
-	switch v := msg.FromID.(type) {
-	case *tg.PeerUser:
-		userId = v.UserID
-	case *tg.PeerChannel:
-	case nil:
-		// Not saving this shit (sorry, too lazy)
-		return Message{}, nil
-	default:
-		return Message{}, fmt.Errorf("unexpected message sender type: %s", v)
+	sender := msg.FromID
+	if sender == nil {
+		sender = &tg.PeerChannel{ChannelID: chatID}
+	}
+	userID, err := SignedPeerID(sender)
+	if err != nil {
+		return Message{}, errors.Wrap(err, "identifying message sender")
 	}
 
 	var fwdFromUser int64
@@ -38,10 +49,7 @@ func SaveMessage(msg *tg.Message, chatID int64, db *sql.DB) (Message, error) {
 		fwdFromUser = v.UserID
 	case *tg.PeerChannel:
 		fwdFromChannel = v.ChannelID
-	case *tg.PeerChat:
-		break
-	case nil:
-		break
+	case *tg.PeerChat, nil:
 	default:
 		return Message{}, fmt.Errorf("unexpected forward peer sender type %s", v)
 	}
@@ -52,54 +60,9 @@ func SaveMessage(msg *tg.Message, chatID int64, db *sql.DB) (Message, error) {
 		hasPhoto = true
 	}
 
-	replyID := 0
-	if msg.ReplyTo != nil {
-		switch v := msg.ReplyTo.(type) {
-		case *tg.MessageReplyHeader: // messageReplyHeader#a6d57763
-			replyID = v.ReplyToMsgID
-		case *tg.MessageReplyStoryHeader:
-			// Story IDs are not message IDs, so they cannot be represented by replyTo.
-		default:
-			return Message{}, fmt.Errorf("unexpected reply type: %T", v)
-		}
-	}
-
-	_, err := db.Exec(`
-		insert or ignore into messages (
-		    id,
-		    sentDate,
-		    chatId,
-		    replyTo,
-		    fwdFromUser,
-		    fwdFromChannel,
-		    withPhoto,
-			userId,
-		    body,
-		    groupedId
-		) values (
-		    :ID,
-			:sentDate,
-			:chatID,
-			:replyTo,
-		    :fwdFromUser,
-		    :fwdFromChannel,
-		    :withPhoto,
-		    :userID,
-		    :body,
-		    :groupedID
-		)`,
-		msg.ID,
-		sentDate,
-		chatID,
-		replyID,
-		fwdFromUser,
-		fwdFromChannel,
-		hasPhoto,
-		userId,
-		msg.Message,
-		msg.GroupedID)
+	replyID, err := replyMessageID(msg.ReplyTo)
 	if err != nil {
-		return Message{}, errors.Wrap(err, "saving message to database")
+		return Message{}, err
 	}
 
 	return Message{
@@ -112,10 +75,61 @@ func SaveMessage(msg *tg.Message, chatID int64, db *sql.DB) (Message, error) {
 		FwdFromChannel: fwdFromChannel,
 		WithPhoto:      hasPhoto,
 		ReplyTo:        replyID,
-		UserID:         userId,
+		UserID:         userID,
 		Body:           msg.Message,
 		GroupedID:      msg.GroupedID,
 	}, nil
+}
+
+func replyMessageID(reply tg.MessageReplyHeaderClass) (int, error) {
+	switch v := reply.(type) {
+	case *tg.MessageReplyHeader:
+		return v.ReplyToMsgID, nil
+	case *tg.MessageReplyStoryHeader, nil:
+		// Story IDs are not message IDs, so they cannot be represented by replyTo.
+		return 0, nil
+	default:
+		return 0, fmt.Errorf("unexpected reply type: %T", v)
+	}
+}
+
+func SaveMessage(msg *tg.Message, chatID int64, db *sql.DB) (Message, error) {
+	message, err := telegramMessage(msg, chatID)
+	if err != nil {
+		return Message{}, err
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return Message{}, errors.Wrap(err, "starting message save")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = tx.Exec(`
+		insert into messages (
+			id, sentDate, chatId, replyTo, fwdFromUser, fwdFromChannel,
+			withPhoto, userId, body, groupedId
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		on conflict(id, chatId) do update set userId = excluded.userId
+		where messages.userId = 0`,
+		message.ID, message.SentDate, message.ChatID, message.ReplyTo,
+		message.FwdFromUser, message.FwdFromChannel, message.WithPhoto,
+		message.UserID, message.Body, message.GroupedID)
+	if err != nil {
+		return Message{}, errors.Wrap(err, "saving message to database")
+	}
+
+	// Only new or repaired messages need a rating pass, not unchanged replays.
+	_, err = tx.Exec(`insert or ignore into rating_queue(chatId, messageId)
+		select ?, ? where changes() > 0`, chatID, msg.ID)
+	if err != nil {
+		return Message{}, errors.Wrap(err, "queueing message for rating")
+	}
+	if err := tx.Commit(); err != nil {
+		return Message{}, errors.Wrap(err, "committing message save")
+	}
+
+	return message, nil
 }
 
 func UpdateMessageBody(db *sql.DB, msg Message) error {
@@ -134,6 +148,12 @@ func UpdateMessageBody(db *sql.DB, msg Message) error {
 }
 
 func SaveReaction(db *sql.DB, reaction Reaction) error {
+	return insertReaction(db, reaction)
+}
+
+func insertReaction(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, reaction Reaction) error {
 	_, err := db.Exec(`
 		insert into reactions (
             chatId,
@@ -178,18 +198,6 @@ func UpdateForwarded(db *sql.DB, chatID int64, messageID int) error {
 		where chatId = :chatID
 			and id = :messageID
 	`, chatID, messageID)
-
-	return err
-}
-
-func DeleteReaction(db *sql.DB, react Reaction) error {
-	_, err := db.Exec(`
-		delete from reactions
-		where messageId = :messageID
-		    and chatId = :chatID
-			and userId = :userID
-			and sentDate = :SentDate
-	`, react.MessageID, react.ChatID, react.UserID, react.SentDate)
 
 	return err
 }
@@ -259,19 +267,6 @@ func GetReplies(db *sql.DB, chatID int64, replyTo int) ([]Message, error) {
 	`, replyTo, chatID)
 	if err != nil {
 		return nil, errors.Wrap(err, "getting message replies")
-	}
-
-	return ScanMessageRows(msgRows)
-}
-
-func GetMessagesAfter(db *sql.DB, chatID int64, date time.Time) ([]Message, error) {
-	msgRows, err := db.Query(`
-				select * from messages
-				where SentDate > :startDate
-				and chatId = :chatID
-			`, date, chatID)
-	if err != nil {
-		return nil, errors.Wrap(err, "getting messages to check")
 	}
 
 	return ScanMessageRows(msgRows)
@@ -351,18 +346,6 @@ func GetRepliesForMessagesBetween(db *sql.DB, chatID int64, start, end time.Time
 	return ScanMessageRows(rows)
 }
 
-func GetMessagesGroup(db *sql.DB, groupedID int64) ([]Message, error) {
-	msgRows, err := db.Query(`
-				select * from messages
-				where groupedId = :groupedID
-			`, groupedID)
-	if err != nil {
-		return nil, errors.Wrap(err, "getting messages to check")
-	}
-
-	return ScanMessageRows(msgRows)
-}
-
 func GetSavedReactions(db *sql.DB, chatID int64, messageID int) ([]Reaction, error) {
 	rows, err := db.Query(`
 		select
@@ -381,6 +364,7 @@ func GetSavedReactions(db *sql.DB, chatID int64, messageID int) ([]Reaction, err
 	if err != nil {
 		return nil, errors.Wrap(err, "querying reactions for message")
 	}
+	defer func() { _ = rows.Close() }()
 
 	var reactions []Reaction
 	for rows.Next() {
@@ -417,7 +401,7 @@ func SaveChat(channel *tg.Channel, db *sql.DB) error {
 	}
 
 	_, err = db.Exec(`
-		insert or ignore into chats (
+		insert into chats (
 			id,
 			accessHash,
 			body
@@ -425,7 +409,10 @@ func SaveChat(channel *tg.Channel, db *sql.DB) error {
 			:ID,
 			:accessHash,
 			:body
-		)
+		) on conflict(id) do update set
+			accessHash = excluded.accessHash,
+			body = excluded.body,
+			updatedAt = datetime('now')
 	`, channel.ID, channel.AccessHash, body)
 	if err != nil {
 		return errors.Wrap(err, "saving chat to database")
@@ -473,6 +460,13 @@ func SetupDB() (*sql.DB, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "opening sqlite database")
 	}
+
+	defer func() {
+		if err != nil {
+			_ = db.Close()
+		}
+	}()
+	db.SetMaxOpenConns(1)
 
 	_, err = db.Exec(`
 		create table if not exists chats (
@@ -540,60 +534,57 @@ func SetupDB() (*sql.DB, error) {
 		return nil, errors.Wrap(err, "creating reactions message index")
 	}
 
-	_, err = db.Exec(`
-		create table if not exists checked_messages (
-			chatId integer not null,
-			messageId integer not null,
-			updatedAt datetime default (datetime('now')),
-			foreign key(messageId, chatId) references messages(id, chatId)
-		);
-
-	`)
-	if err != nil {
-		return nil, errors.Wrap(err, "creating checked_messages table")
+	if err = setupWork(db); err != nil {
+		return nil, errors.Wrap(err, "creating monitor tables")
+	}
+	if err = SetupDeliveries(db); err != nil {
+		return nil, errors.Wrap(err, "creating delivery tables")
 	}
 	return db, nil
 }
 
 func SyncPeerReactions(botdb *sql.DB, old, new []Reaction) (err error) {
-	for _, react := range new {
-		hasNewReaction := false
-		for _, el := range old {
-			if el.SentDate.Equal(react.SentDate) &&
-				el.UserID == react.UserID &&
-				el.ChatID == react.ChatID {
-				hasNewReaction = true
-				break
-			}
-		}
+	if len(old) == 0 && len(new) == 0 {
+		return nil
+	}
+	target, err := reactionTarget(old, new)
+	if err != nil {
+		return err
+	}
 
-		if !hasNewReaction {
-			err = SaveReaction(botdb, react)
-			if err != nil {
-				return errors.Wrap(err, "saving new reaction")
+	tx, err := botdb.Begin()
+	if err != nil {
+		return errors.Wrap(err, "starting reaction sync")
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.Exec(`delete from reactions where chatId = ? and messageId = ?`, target.ChatID, target.MessageID)
+	if err != nil {
+		return errors.Wrap(err, "clearing previous reactions")
+	}
+	for _, reaction := range new {
+		if err := insertReaction(tx, reaction); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func reactionTarget(old, new []Reaction) (Reaction, error) {
+	var target Reaction
+	if len(old) > 0 {
+		target = old[0]
+	} else {
+		target = new[0]
+	}
+	for _, snapshot := range [][]Reaction{old, new} {
+		for _, r := range snapshot {
+			if r.ChatID != target.ChatID || r.MessageID != target.MessageID {
+				return Reaction{}, errors.New("reaction snapshot spans multiple messages")
 			}
 		}
 	}
 
-	for _, oldReact := range old {
-		hasOldReaction := false
-		for _, el := range new {
-			if el.SentDate.Equal(oldReact.SentDate) &&
-				el.UserID == oldReact.UserID &&
-				el.ChatID == oldReact.ChatID {
-				hasOldReaction = true
-				break
-			}
-		}
-		if !hasOldReaction {
-			err = DeleteReaction(botdb, oldReact)
-			if err != nil {
-				return errors.Wrap(err, "deleting reaction")
-			}
-		}
-	}
-
-	return nil
+	return target, nil
 }
 
 func GetOnlySavedChats(sources []tg.InputPeerChannel, db *sql.DB) ([]Chat, error) {
@@ -648,71 +639,4 @@ func GetOnlySavedChats(sources []tg.InputPeerChannel, db *sql.DB) ([]Chat, error
 	}
 
 	return chats, nil
-}
-
-func GetMissedMessagesRanges(chatID int64, db *sql.DB) ([][2]int, error) {
-	// Run query to get all IDs
-	rows, err := db.Query(`
-		-- Select all ids from messages
-		SELECT id
-		FROM messages
-		where chatId = :chatID
-
-		-- Union all ids from checked_messages that are not found in messages
-		UNION ALL
-
-		SELECT messageId as id
-		FROM checked_messages
-		where chatId = :chatID;
-	`, chatID)
-	if err != nil {
-		return nil, errors.Wrap(err, "querying message IDs")
-	}
-	defer func() { _ = rows.Close() }()
-
-	// Retrieve all IDs and store them in the slice
-	var ids []int
-	for rows.Next() {
-		var id int
-		err := rows.Scan(&id)
-		if err != nil {
-			return nil, errors.Wrap(err, "scanning message ID")
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, errors.Wrap(err, "iterating message IDs")
-	}
-
-	sort.Ints(ids)
-
-	// Check for missing IDs
-	var missingRanges [][2]int
-	for i := 0; i < len(ids)-1; i++ {
-		if ids[i+1]-ids[i] > 1 {
-			missingRange := [2]int{ids[i] + 1, ids[i+1] - 1}
-			missingRanges = append(missingRanges, missingRange)
-		}
-	}
-
-	return missingRanges, nil
-}
-
-func MarkRangeAsChecked(chatID int64, start, end int, db *sql.DB) error {
-	for i := start; i <= end; i++ {
-		_, err := db.Exec(`
-			insert or ignore into checked_messages (
-				chatId,
-				messageId
-			) values (
-				:chatID,
-				:messageID
-			)
-		`, chatID, i)
-		if err != nil {
-			return errors.Wrap(err, "deleting checked message")
-		}
-	}
-
-	return nil
 }

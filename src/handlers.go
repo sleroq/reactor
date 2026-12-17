@@ -15,53 +15,17 @@ import (
 	"go.uber.org/zap"
 )
 
-type HandlerContext struct {
-	ctx     context.Context
-	u       *tg.UpdateNewChannelMessage
-	peerDB  *pebble.PeerStorage
-	botDB   *sql.DB
-	watcher *monitor.Monitor
-}
-
-func ChannelMessageHandler(req HandlerContext, options Options, logger *zap.SugaredLogger) (err error) {
-	msg, ok := req.u.Message.(*tg.Message)
+func ChannelMessageHandler(message tg.MessageClass, sources []tg.InputPeerChannel, database *sql.DB) error {
+	msg, ok := message.(*tg.Message)
 	if !ok {
 		return nil
 	}
-
-	// Use PeerID to find peer because *Short updates does not contain any entities, so it necessary to
-	// store some entities.
-	//
-	// Storage can be filled using PeerCollector (i.e. fetching all dialogs first).
-	p, err := storage.FindPeer(req.ctx, req.peerDB, msg.GetPeerID())
-	if err != nil {
-		return errors.Wrap(err, "finding peer")
-	}
-
-	// Skip if peer is not a channel.
-	if p.Channel == nil {
+	peer, ok := msg.PeerID.(*tg.PeerChannel)
+	if !ok || !monitorsChannel(sources, peer.ChannelID) {
 		return nil
 	}
-
-	//fmt.Println(msg.Message, p.Channel.ID, p.Channel.AccessHash)
-	//fmt.Println(helpers.FormatObject(msg))
-
-	if !monitorsChannel(options.ChatsToMonitor, p.Channel.ID) {
-		return nil
-	}
-
-	err = db.SaveChat(p.Channel, req.botDB)
-	if err != nil {
-		return errors.Wrap(err, "saving chat")
-	}
-
-	_, err = db.SaveMessage(msg, p.Channel.ID, req.botDB)
-	if err != nil {
-		fmt.Println(err)
-		return errors.Wrap(err, "saving message")
-	}
-
-	return nil
+	_, err := db.SaveMessage(msg, peer.ChannelID, database)
+	return err
 }
 
 type CommandHandlerContext struct {

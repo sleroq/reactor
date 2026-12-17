@@ -5,6 +5,7 @@ import (
 
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/tg"
+	"github.com/sleroq/reactor/src/db"
 )
 
 func (b *Bot) GetMessageText(chat tg.InputChannel, msgID int) (string, error) {
@@ -13,22 +14,25 @@ func (b *Bot) GetMessageText(chat tg.InputChannel, msgID int) (string, error) {
 		ID:      []tg.InputMessageClass{&tg.InputMessageID{ID: msgID}},
 	})
 	if err != nil {
-		return "", errors.Wrap(err, "getting message from telegram")
+		return "", singleMessageError(msgID, err)
 	}
 
-	channelMessages, ok := messages.(*tg.MessagesChannelMessages)
+	result, ok := messages.(tg.ModifiedMessagesMessages)
 	if !ok {
 		return "", fmt.Errorf("unexpected messages type: %T", messages)
 	}
-	if len(channelMessages.Messages) == 0 {
-		return "", fmt.Errorf("message %d not found", msgID)
+	items := result.GetMessages()
+	if len(items) == 0 {
+		return "", errors.Wrapf(db.ErrMessageGone, "message %d missing", msgID)
 	}
-
-	msg, ok := channelMessages.Messages[0].(*tg.Message)
-	if !ok {
-		return "", fmt.Errorf("unexpected message type: %T", channelMessages.Messages[0])
+	switch msg := items[0].(type) {
+	case *tg.MessageEmpty:
+		return "", errors.Wrapf(db.ErrMessageGone, "message %d empty", msgID)
+	case *tg.Message:
+		return msg.Message, nil
+	default:
+		return "", fmt.Errorf("unexpected message type: %T", msg)
 	}
-	return msg.Message, nil
 }
 
 func (b *Bot) GetMessages(chatID, accessHash int64, messageIDs []int) ([]tg.MessageClass, error) {

@@ -1,7 +1,6 @@
 package monitor
 
 import (
-	"context"
 	"database/sql"
 	"fmt"
 	"go.uber.org/zap"
@@ -34,11 +33,12 @@ type Chats struct {
 
 // telegramClient is the subset of Telegram operations required to monitor chats.
 type telegramClient interface {
-	ForwardMessages(db.Chat, tg.InputPeerClass, []db.Message, bool) error
+	ForwardMessages(db.Chat, tg.InputPeerClass, []db.Message, []int64, bool) error
+	GetHistory(db.Chat, db.HistoryPage) ([]tg.MessageClass, error)
 	GetCustomEmoji([]int64) (map[int64]string, error)
 	GetMessages(int64, int64, []int) ([]tg.MessageClass, error)
 	GetMessageText(tg.InputChannel, int) (string, error)
-	GetMessagesReactions(db.Chat, []db.Message, time.Duration, *zap.SugaredLogger) ([]*tg.UpdateMessageReactions, error)
+	GetMessagesReactions(db.Chat, []db.Message) ([]*tg.UpdateMessageReactions, error)
 	GetReactionsList(db.Message, int64) (*tg.MessagesMessageReactionsList, error)
 }
 
@@ -49,20 +49,22 @@ type Options struct {
 	TargetForwardsPerDay   int
 	Chats                  Chats
 	NoQuoteWhitelist       []int64
+	NarrowRange            time.Duration
+	WideRange              time.Duration
+	NarrowFrequency        time.Duration
+	WideFrequency          time.Duration
+	Recover                bool
 }
 
 type Monitor struct {
 	db              *sql.DB
 	bot             telegramClient
 	options         Options
-	mu              *sync.Mutex
 	thresholdsMu    *sync.Mutex
 	thresholdsCache map[int64]cachedThresholds
 	logger          *zap.SugaredLogger
 }
 
-const MsgReqDelay = 30 * time.Second
-const RecoveringDelay = 5 * time.Minute
 const thresholdCacheDuration = time.Hour
 
 type messageCategory int
@@ -87,178 +89,9 @@ func New(options Options, db *sql.DB, bot telegramClient, parentLogger *zap.Suga
 		bot,
 		options,
 		&sync.Mutex{},
-		&sync.Mutex{},
 		make(map[int64]cachedThresholds),
 		logger,
 	}
-}
-
-func (m Monitor) RecoverSync() error {
-	errChan := make(chan error)
-
-	go func() {
-		errChan <- m.checkForMissedMessages()
-	}()
-
-	err := <-errChan
-
-	return err
-}
-
-// WatchSync runs reactions & replies monitor
-// delay - duration between each check
-// ageLimit - duration in which messages will be monitored
-func (m Monitor) WatchSync(ctx context.Context, delay time.Duration, ageLimit time.Duration) {
-	go func() {
-		ticker := time.NewTicker(delay)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				m.logger.Info("Stopping WatchSync")
-				return
-			case <-ticker.C:
-				if err := m.checkMessagesSafely(ageLimit); err != nil {
-					m.logger.Errorf("error checking for new messages: %s", err)
-				}
-			}
-		}
-	}()
-}
-
-// WatchAsync runs reactions & replies monitor
-// with mutex to avoid running multiple instances
-func (m Monitor) checkMessagesSafely(ageLimit time.Duration) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	return m.checkForNewMessages(ageLimit)
-}
-
-func (m Monitor) checkForNewMessages(ageLimit time.Duration) error {
-	startDate := time.Now().Add(-ageLimit)
-
-	chats, err := db.GetOnlySavedChats(m.options.Chats.Sources, m.db)
-	if err != nil {
-		return errors.Wrap(err, "getting saved chats from database")
-	}
-
-	for _, chat := range chats {
-		messages, err := db.GetMessagesAfter(m.db, chat.ID, startDate)
-		if err != nil {
-			return errors.Wrap(err, "getting messages from database")
-		}
-
-		if len(messages) == 0 {
-			continue
-		}
-
-		err = m.checkMessages(chat, messages)
-		if err != nil {
-			return errors.Wrap(err, "checking messages")
-		}
-	}
-
-	return nil
-}
-
-func (m Monitor) checkMessages(chat db.Chat, messages []db.Message) error {
-	reactionUpdates, err := m.bot.GetMessagesReactions(chat, messages, MsgReqDelay, m.logger)
-	if err != nil {
-		return errors.Wrap(err, "getting reactions for all messages")
-	}
-
-	reactionsGroup := make(map[int]tg.MessageReactions)
-	messagesGroup := make(map[int]db.Message)
-	for _, msg := range messages {
-		messagesGroup[msg.ID] = msg
-	}
-
-	for _, update := range reactionUpdates {
-		reactionsGroup[update.MsgID] = update.Reactions
-	}
-
-	// Update reactions per-message
-	for messageId, msgReactions := range reactionsGroup {
-		msg := messagesGroup[messageId]
-
-		reactions, err := m.syncReactions(msgReactions, msg, chat.AccessHash)
-		if err != nil {
-			return errors.Wrap(err, "syncing reactions")
-		}
-
-		// Ignore already forwarded messages
-		if msg.Forwarded {
-			continue
-		}
-
-		totalRating, err := m.rateMessage(reactions, msg)
-		if err != nil {
-			return errors.Wrap(err, "rating message")
-		}
-
-		thresholds, err := m.dynamicThresholds(chat.ID, time.Now())
-		if err != nil {
-			return errors.Wrap(err, "calculating dynamic thresholds")
-		}
-		threshold := thresholds[categoryOf(msg)]
-
-		if totalRating > threshold {
-			// Checking to see if message was edited
-			msg, err = m.UpdateMessage(tg.InputChannel{
-				ChannelID:  chat.ID,
-				AccessHash: chat.AccessHash,
-			}, msg)
-			if err != nil {
-				return errors.Wrap(err, "updating message")
-			}
-
-			finalRating, err := m.rateMessage(reactions, msg)
-			if err != nil {
-				return errors.Wrap(err, "rating message")
-			}
-			if finalRating <= threshold {
-				return nil
-			}
-
-			fmt.Println(
-				"forwarding msg", messageId,
-				"with", totalRating, "rating",
-			)
-
-			noQuote := true
-			for _, id := range m.options.NoQuoteWhitelist {
-				if id == msg.FwdFromChannel || id == msg.FwdFromUser || id == msg.UserID {
-					noQuote = false
-					break
-				}
-			}
-
-			messages := []db.Message{msg}
-			if msg.GroupedID != 0 {
-				messages, err = db.GetMessagesGroup(m.db, msg.GroupedID)
-				if err != nil {
-					return errors.Wrap(err, "getting grouped messages")
-				}
-			}
-
-			for _, destination := range m.options.Chats.Destinations {
-				err = m.bot.ForwardMessages(chat, destination, messages, noQuote)
-				if err != nil {
-					return errors.Wrap(err, "forwarding a msg")
-				}
-			}
-
-			// FIXME: Maybe move this up, so we don't retry to forward on errors
-			err = db.UpdateForwarded(m.db, chat.ID, messageId)
-			if err != nil {
-				return errors.Wrap(err, "updating forwarded status")
-			}
-		}
-	}
-
-	return nil
 }
 
 func (m Monitor) UpdateMessage(chat tg.InputChannel, msg db.Message) (db.Message, error) {
@@ -290,34 +123,20 @@ func (m Monitor) syncReactions(new tg.MessageReactions, msg db.Message, accessHa
 		totalReactions += result.Count
 	}
 
-	// Check if we can trust "recent reactions"
-	// If so - save recent reactions
-	if len(new.RecentReactions) == totalReactions {
-		reactions, err = m.asReactions(new.RecentReactions, msg)
+	peers := new.RecentReactions
+	if len(peers) != totalReactions {
+		list, err := m.bot.GetReactionsList(msg, accessHash)
 		if err != nil {
-			return nil, errors.Wrap(err, "converting reaction")
+			return nil, errors.Wrap(err, "getting reactions list")
 		}
-
-		err = db.SyncPeerReactions(m.db, old, reactions)
-		if err != nil {
-			return nil, errors.Wrap(err, "syncing recent reactions")
-		}
-	} else {
-		// If we can't use recent reaction, we have to request reactionsList
-		reactionsList, err := m.bot.GetReactionsList(msg, accessHash)
-		if err != nil {
-			return nil, errors.Wrap(err, "getting reactions list from telegram")
-		}
-
-		reactions, err = m.asReactions(reactionsList.Reactions, msg)
-		if err != nil {
-			return nil, errors.Wrap(err, "converting reaction")
-		}
-
-		err = db.SyncPeerReactions(m.db, old, reactions)
-		if err != nil {
-			return nil, errors.Wrap(err, "syncing reactions reactions")
-		}
+		peers = list.Reactions
+	}
+	reactions, err = m.asReactions(peers, msg)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.SyncPeerReactions(m.db, old, reactions); err != nil {
+		return nil, errors.Wrap(err, "syncing reactions")
 	}
 
 	return reactions, nil
@@ -580,103 +399,4 @@ func (m Monitor) MessageRating(chatID int64, messageID int) (rating, threshold i
 	}
 
 	return totalRating, thresholds[categoryOf(msg)], nil
-}
-
-func (m Monitor) checkForMissedMessages() error {
-	logger := m.logger.Named("recovering")
-
-	chats, err := db.GetOnlySavedChats(m.options.Chats.Sources, m.db)
-	if err != nil {
-		return errors.Wrap(err, "getting saved chats from database")
-	}
-
-	for _, chat := range chats {
-		missingRanges, err := db.GetMissedMessagesRanges(chat.ID, m.db)
-		if err != nil {
-			return errors.Wrap(err, "getting missed messages ranges")
-		}
-
-		logger.Infof("checking chat %d for missing messages", chat.ID)
-		logger.Debugf("missing ranges: %v", missingRanges)
-
-		for _, missingRange := range missingRanges {
-			count := missingRange[1] - missingRange[0] + 1
-
-			logger.Debugf("start: %d, count: %d", missingRange[0], count)
-
-			// Telegram accepts at most 100 message IDs per call.
-			for _, messageIDs := range messageIDBatches(missingRange) {
-				batchStart := messageIDs[0]
-				batchEnd := messageIDs[len(messageIDs)-1]
-				logger.Debugf("checking missing range: %v with message IDs: %d-%d", missingRange, batchStart, batchEnd)
-
-				if len(messageIDs) == 100 {
-					logger.Debugf("sleeping for %s, to make recovering slow", RecoveringDelay)
-					time.Sleep(RecoveringDelay)
-				}
-
-				part, err := m.bot.GetMessages(chat.ID, chat.AccessHash, messageIDs)
-				if err != nil {
-					return errors.Wrap(err, "getting messages")
-				}
-
-				logger.Debugf("got %d messages from telegram", len(part))
-
-				var savedMessages []db.Message
-
-				for _, messageClass := range part {
-					var message *tg.Message
-					switch v := messageClass.(type) {
-					case *tg.Message:
-						message = v
-					case *tg.MessageService:
-						logger.Infof("skipping service message: %s", helpers.FormatObject(v))
-						continue
-					case *tg.MessageEmpty:
-						logger.Infof("skipping empty message: %s", helpers.FormatObject(v))
-						continue
-					default:
-						return errors.New("unexpected message type")
-					}
-
-					// Save message
-					dbMessage, err := db.SaveMessage(message, chat.ID, m.db)
-					if err != nil {
-						return errors.Wrap(err, "saving message")
-					}
-					savedMessages = append(savedMessages, dbMessage)
-				}
-
-				err = m.checkMessages(chat, savedMessages)
-				if err != nil {
-					return errors.Wrap(err, "checking messages")
-				}
-			}
-
-			err = db.MarkRangeAsChecked(chat.ID, missingRange[0], missingRange[1], m.db)
-			if err != nil {
-				return errors.Wrap(err, "marking range as checked")
-			}
-
-			logger.Infof("finished checking missing range with %d messages", count)
-
-			logger.Debugf("sleeping for %s, to make recovering slow", RecoveringDelay)
-			time.Sleep(RecoveringDelay)
-		}
-	}
-
-	return nil
-}
-
-func messageIDBatches(messageRange [2]int) [][]int {
-	batches := make([][]int, 0, (messageRange[1]-messageRange[0])/100+1)
-	for batchStart := messageRange[0]; batchStart <= messageRange[1]; batchStart += 100 {
-		batchEnd := min(batchStart+99, messageRange[1])
-		ids := make([]int, 0, batchEnd-batchStart+1)
-		for id := batchStart; id <= batchEnd; id++ {
-			ids = append(ids, id)
-		}
-		batches = append(batches, ids)
-	}
-	return batches
 }
