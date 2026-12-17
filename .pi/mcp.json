@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "telegram": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/Users/sleroq/develop/temp/telegram-mcp",
+        "run",
+        "main.py"
+      ]
+    }
+  }
+}
