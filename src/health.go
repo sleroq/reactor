@@ -9,13 +9,15 @@ import (
 	"time"
 
 	"github.com/go-faster/errors"
+	"github.com/sleroq/reactor/src/db"
 )
 
 const progressTimeout = 5 * time.Minute
 
 type chatProgress struct {
-	at, history time.Time
-	lag         time.Duration
+	at, history                   time.Time
+	ratingLimited, historyLimited time.Time
+	stats                         db.WorkStats
 }
 
 type health struct {
@@ -32,28 +34,65 @@ func (h *health) commandStarted() {
 	h.commandReady = true
 }
 
-func (h *health) history(chat int64) {
+func limitedSince(previous, now time.Time, limited bool) time.Time {
+	if !limited {
+		return time.Time{}
+	}
+	if previous.IsZero() {
+		return now
+	}
+	return previous
+}
+
+func (h *health) history(chat int64, limited bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	p := h.chats[chat]
 	p.history = time.Now()
+	p.historyLimited = limitedSince(p.historyLimited, p.history, limited)
 	h.chats[chat] = p
 }
 
-func (h *health) progress(chat int64, lag time.Duration) {
+func (h *health) progress(chat int64, stats db.WorkStats, limited bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	p := h.chats[chat]
-	p.at, p.lag = time.Now(), lag
+	if !h.requireHistory {
+		stats.PendingIDs = 0
+	}
+	p.at, p.stats = time.Now(), stats
+	p.ratingLimited = limitedSince(p.ratingLimited, p.at, limited)
 	h.chats[chat] = p
 }
 
-func (h *health) status(now time.Time) (bool, time.Duration, error) {
+type metrics struct {
+	liveLag, historyAge, historyStalled, pendingIDs, rateLimited int64
+}
+
+func (m *metrics) observe(now time.Time, p chatProgress) {
+	s := p.stats
+	if s.LiveDue != 0 {
+		m.liveLag = max(m.liveLag, now.Unix()-s.LiveDue)
+	}
+	if s.PendingIDs > 0 {
+		m.pendingIDs += s.PendingIDs
+		m.historyAge = max(m.historyAge, now.Unix()-s.HistoryStarted)
+		m.historyStalled = max(m.historyStalled, now.Unix()-max(s.HistoryStarted, s.HistoryAdvanced))
+	}
+	for _, since := range []time.Time{p.ratingLimited, p.historyLimited} {
+		if !since.IsZero() {
+			m.rateLimited = max(m.rateLimited, now.Unix()-since.Unix())
+		}
+	}
+}
+
+func (h *health) status(now time.Time) (bool, metrics, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	ready := h.commandReady
-	var lag time.Duration
+	var stats metrics
 	for id, p := range h.chats {
+		stats.observe(now, p)
 		if h.requireHistory && p.history.Before(p.at) {
 			p.at = p.history
 		}
@@ -61,19 +100,18 @@ func (h *health) status(now time.Time) (bool, time.Duration, error) {
 			ready = false
 			continue
 		}
-		lag = max(lag, p.lag)
 		if now.Sub(p.at) > progressTimeout {
-			return false, lag, errors.Errorf("chat %d has not completed a pass since %s", id, p.at)
+			return false, stats, errors.Errorf("chat %d has not completed a pass since %s", id, p.at)
 		}
 	}
 	if !ready && now.Sub(h.started) > progressTimeout {
-		return false, lag, errors.New("Telegram clients did not become ready")
+		return false, stats, errors.New("Telegram clients did not become ready")
 	}
-	return ready, lag, nil
+	return ready, stats, nil
 }
 
 func (h *health) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	ready, lag, _ := h.status(time.Now())
+	ready, stats, _ := h.status(time.Now())
 	switch r.URL.Path {
 	case "/healthz":
 		if !ready {
@@ -87,7 +125,14 @@ func (h *health) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if ready {
 			value = 1
 		}
-		_, _ = fmt.Fprintf(w, "reactor_healthy %d\nreactor_lag_seconds %.0f\n", value, lag.Seconds())
+		_, _ = fmt.Fprintf(w, `reactor_healthy %d
+reactor_lag_seconds %d
+reactor_live_lag_seconds %d
+reactor_history_age_seconds %d
+reactor_history_stalled_seconds %d
+reactor_history_pending_ids %d
+reactor_rate_limited_seconds %d
+`, value, stats.liveLag, stats.liveLag, stats.historyAge, stats.historyStalled, stats.pendingIDs, stats.rateLimited)
 	default:
 		http.NotFound(w, r)
 	}

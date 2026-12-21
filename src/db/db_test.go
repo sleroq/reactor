@@ -38,6 +38,83 @@ func TestHistoryMigrationDoesNotHoldFutureOutages(t *testing.T) {
 	}
 }
 
+func TestWorkStatsClassifyRatingsAtDueTime(t *testing.T) {
+	database := reactionDatabase(t)
+	now := time.Now().Truncate(time.Second)
+	for id, age := range []time.Duration{48 * time.Hour, 2 * time.Hour} {
+		msg, err := SaveMessage(&tg.Message{ID: id + 1, Date: int(now.Add(-age).Unix())}, 10, database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := FinishRating(database, msg, now.Add(-time.Duration(3-id)*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stats, err := ReadWorkStats(database, 10, time.Hour)
+	if err != nil || stats.LiveDue != now.Add(-2*time.Hour).Unix() {
+		t.Fatalf("old live rating was lost or historical rating counted: %+v %v", stats, err)
+	}
+}
+
+func TestHistoryProgressMigration(t *testing.T) {
+	database := reactionDatabase(t)
+	now := time.Now().Unix()
+	if _, err := database.Exec("INSERT INTO history_pages VALUES(10,0,800,unixepoch()-72000)"); err != nil {
+		t.Fatal(err)
+	}
+	// Upgrade with an existing backfill: seed progress once without losing its age.
+	if err := setupWork(database); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := ReadWorkStats(database, 10, time.Hour)
+	if err != nil || stats.HistoryAdvanced < now || stats.PendingIDs != 799 {
+		t.Fatalf("initial: %+v %v", stats, err)
+	}
+	if _, err := database.Exec("UPDATE history_progress SET advanced=42"); err != nil {
+		t.Fatal(err)
+	}
+	if err := setupWork(database); err != nil {
+		t.Fatal(err)
+	}
+	if restarted, err := ReadWorkStats(database, 10, time.Hour); err != nil || restarted.HistoryAdvanced != 42 {
+		t.Fatalf("restart reset progress: %+v %v", restarted, err)
+	}
+}
+
+func TestOnlyBackfillAdvancesHistoryProgress(t *testing.T) {
+	database := reactionDatabase(t)
+	stats := func() WorkStats {
+		t.Helper()
+		s, err := ReadWorkStats(database, 10, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	if _, err := database.Exec("INSERT INTO history_pages VALUES(10,0,800,42)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := AdvancePage(database, 10, HistoryPage{After: 901}, 902, 902); err != nil {
+		t.Fatal(err)
+	}
+	if poll := stats(); poll.HistoryAdvanced != 0 {
+		t.Fatalf("head poll: %+v", poll)
+	}
+	if err := AdvancePage(database, 10, HistoryPage{Before: 800}, 799, 700); err != nil {
+		t.Fatal(err)
+	}
+	advanced := stats()
+	if advanced.HistoryStarted != 42 || advanced.HistoryAdvanced == 0 {
+		t.Fatalf("progress: %+v", advanced)
+	}
+	if err := AdvancePage(database, 10, HistoryPage{Before: 700}, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if done := stats(); done != (WorkStats{}) {
+		t.Fatalf("idle: %+v", done)
+	}
+}
+
 func TestSingleConnectionConcurrentChatsAndScanError(t *testing.T) {
 	t.Chdir(t.TempDir())
 	database, err := SetupDB()

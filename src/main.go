@@ -182,8 +182,8 @@ func prepareTelegramRuntime(
 	updatesRecovery := updates.New(policy)
 
 	waiter := floodwait.NewWaiter().WithServerErrorRetries(2).WithAdaptivePacing(time.Second, 30*time.Second).WithCallback(func(ctx context.Context, wait floodwait.FloodWait) {
-		lg.Warn("Flood wait", zap.Duration("wait", wait.Duration))
-		logger.Warn("Flood wait", zap.Duration("wait", wait.Duration))
+		lg.Warn("Telegram retry", zap.String("method", wait.Name), zap.Duration("wait", wait.Duration), zap.Error(wait.Err))
+		logger.Warnw("Telegram retry", "method", wait.Name, "wait", wait.Duration, "error", wait.Err)
 	})
 
 	clientOptions := telegram.Options{

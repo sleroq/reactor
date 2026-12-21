@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"database/sql"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-faster/errors"
@@ -29,23 +30,25 @@ func (m Monitor) Run(ctx context.Context, api *tg.Client, gaps <-chan struct{}, 
 	}
 
 	workers, ctx := errgroup.WithContext(ctx)
-	m.bot = bot.New(ctx, api)
+	m.bot = bot.New(ctx, tg.NewClient(newMonitorRPC(api.Invoker())))
+	var liveLimited atomic.Bool
 	if m.options.Recover {
-		workers.Go(func() error { return m.historyLoop(ctx, chats, gaps, progress.History) })
+		workers.Go(func() error { return m.historyLoop(ctx, chats, gaps, progress.History, &liveLimited) })
 	}
-	workers.Go(func() error { return m.ratingLoop(ctx, chats, progress.Rating) })
+	workers.Go(func() error { return m.ratingLoop(ctx, chats, progress.Rating, &liveLimited) })
 	return workers.Wait()
 }
 
 type Progress struct {
-	History func(int64)
-	Rating  func(int64, time.Duration)
+	History func(chat int64, limited bool)
+	Rating  func(chat int64, stats db.WorkStats, limited bool)
 }
 
 const passDelay = 15 * time.Second
 
-func (m Monitor) historyLoop(ctx context.Context, chats []db.Chat, gaps <-chan struct{}, progress func(int64)) error {
+func (m Monitor) historyLoop(ctx context.Context, chats []db.Chat, gaps <-chan struct{}, progress func(int64, bool), liveLimited *atomic.Bool) error {
 	var nextHead time.Time
+	retryHead := make(map[int64]bool)
 	failures := make(map[int64]int)
 	for {
 		head := !time.Now().Before(nextHead)
@@ -57,15 +60,18 @@ func (m Monitor) historyLoop(ctx context.Context, chats []db.Chat, gaps <-chan s
 				return ctx.Err()
 			}
 			var err error
-			if head || failures[chat.ID] > 0 {
+			if head || retryHead[chat.ID] {
 				err = m.reconcile(chat, false)
+				retryHead[chat.ID] = err != nil
 			}
-			err = errors.Join(err, m.reconcile(chat, true))
+			if err == nil && !liveLimited.Load() {
+				err = m.reconcile(chat, true)
+			}
 			if fatal := m.checkFailure(chat.ID, "history", failures, err); fatal != nil {
 				return fatal
 			}
-			if err == nil {
-				progress(chat.ID)
+			if err == nil || onlyDeferred(err) {
+				progress(chat.ID, err != nil)
 			}
 		}
 		select {
@@ -78,29 +84,35 @@ func (m Monitor) historyLoop(ctx context.Context, chats []db.Chat, gaps <-chan s
 	}
 }
 
-func (m Monitor) ratingLoop(ctx context.Context, chats []db.Chat, progress func(int64, time.Duration)) error {
+func (m Monitor) ratingLoop(ctx context.Context, chats []db.Chat, progress func(int64, db.WorkStats, bool), liveLimited *atomic.Bool) error {
 	failures := make(map[int64]int)
 	for {
 		// Visit every source's recent queue before spending time on older work.
 		recent := make(map[int64]error)
+		limited := false
 		for _, chat := range chats {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			recent[chat.ID] = errors.Join(m.resumeDeliveries(chat), m.rateDue(ctx, chat, true))
+			limited = limited || errors.Is(recent[chat.ID], errDeferred)
 		}
+		liveLimited.Store(limited)
 		for _, chat := range chats {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			wide := m.rateDue(ctx, chat, false)
-			lag, err := db.Lag(m.db, chat.ID)
+			var wide error
+			if !limited {
+				wide = m.rateDue(ctx, chat, false)
+			}
+			stats, err := db.ReadWorkStats(m.db, chat.ID, m.options.NarrowRange)
 			err = errors.Join(recent[chat.ID], wide, err)
 			if fatal := m.checkFailure(chat.ID, "rating", failures, err); fatal != nil {
 				return fatal
 			}
-			if err == nil {
-				progress(chat.ID, lag)
+			if err == nil || onlyDeferred(err) {
+				progress(chat.ID, stats, err != nil)
 			}
 		}
 		select {
@@ -114,6 +126,9 @@ func (m Monitor) ratingLoop(ctx context.Context, chats []db.Chat, progress func(
 func (m Monitor) checkFailure(chat int64, worker string, failures map[int64]int, err error) error {
 	if err == nil {
 		failures[chat] = 0
+		return nil
+	}
+	if onlyDeferred(err) {
 		return nil
 	}
 	failures[chat]++
@@ -211,10 +226,11 @@ func (m Monitor) rateDue(ctx context.Context, chat db.Chat, recent bool) error {
 	if err != nil || len(messages) == 0 {
 		return err
 	}
-	reactions, gone, err := m.reactionBatch(chat, messages)
+	reactions, gone, batchErr := m.reactionBatch(chat, messages)
 	if reactions == nil {
-		return err
+		return batchErr
 	}
+	err = batchErr
 
 	for _, msg := range messages {
 		if ctx.Err() != nil {
@@ -231,7 +247,11 @@ func (m Monitor) rateDue(ctx context.Context, chat db.Chat, recent bool) error {
 				continue
 			}
 		} else if !gone[msg.ID] {
-			err = errors.Join(err, errors.Errorf("missing reaction response for %d", msg.ID))
+			// A failed fallback leaves these rows queued. Don't turn a flood
+			// wait into a second, non-retryable "missing response" error.
+			if batchErr == nil {
+				err = errors.Join(err, errors.Errorf("missing reaction response for %d", msg.ID))
+			}
 			continue
 		}
 		if finishErr := db.FinishRating(m.db, msg, next); finishErr != nil {
