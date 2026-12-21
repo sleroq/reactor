@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -169,12 +170,75 @@ func TestRatingFailureAndEditDoNotSkipRestOfBatch(t *testing.T) {
 	}
 }
 
+type limitedClient struct {
+	historyClient
+	ratings, pages int
+}
+
+func (c *limitedClient) GetMessagesReactions(db.Chat, []db.Message) ([]*tg.UpdateMessageReactions, error) {
+	c.ratings++
+	return nil, errDeferred
+}
+
+func (c *limitedClient) GetHistory(db.Chat, db.HistoryPage) ([]tg.MessageClass, error) {
+	c.pages++
+	return nil, nil
+}
+
+func queueLiveAndHistoricalWork(t *testing.T, m *Monitor) {
+	t.Helper()
+	for id, age := range []time.Duration{time.Minute, 24 * time.Hour} {
+		if _, err := db.SaveMessage(testMessage(id+1, age), 10, m.db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.InitHistory(m.db, 10, time.Now().Add(-m.options.WideRange)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AdvancePage(m.db, 10, db.HistoryPage{}, 500, 401); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.db.Exec("UPDATE rating_queue SET due=unixepoch()-1"); err != nil {
+		t.Fatal(err)
+	}
+
+}
+
+func TestLiveCooldownPausesBackfillNotHeadPolls(t *testing.T) {
+	t.Chdir(t.TempDir())
+	client := &limitedClient{}
+	m := newWatcher(t, client)
+	queueLiveAndHistoricalWork(t, m)
+
+	var limited atomic.Bool
+	chats := []db.Chat{{ID: 10}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := m.ratingLoop(ctx, chats, func(_ int64, stats db.WorkStats, throttled bool) {
+		if !throttled || stats.LiveDue == 0 {
+			t.Error("missing deferred live rating")
+		}
+		cancel()
+	}, &limited)
+	if !errors.Is(err, context.Canceled) || client.ratings != 1 {
+		t.Fatalf("ratings=%d err=%v", client.ratings, err)
+	}
+
+	headCtx, stop := context.WithCancel(t.Context())
+	defer stop()
+	err = m.historyLoop(headCtx, chats, nil, func(int64, bool) { stop() }, &limited)
+	if !errors.Is(err, context.Canceled) || client.pages != 1 {
+		t.Fatalf("pages=%d err=%v", client.pages, err)
+	}
+}
+
 func TestPersistentFailureEscalatesPerChat(t *testing.T) {
 	m := Monitor{logger: zap.NewNop().Sugar()}
 	failures := make(map[int64]int)
 	failure := errors.New("no access")
+	batch := errors.Join(errDeferred, failure)
 	for range 3 {
-		if err := m.checkFailure(10, "history", failures, failure); err != nil {
+		if err := m.checkFailure(10, "history", failures, batch); err != nil {
 			t.Fatal(err)
 		}
 		if err := m.checkFailure(20, "history", failures, nil); err != nil {
@@ -203,12 +267,12 @@ func TestRecoveryCancelsInFlightTelegramCall(t *testing.T) {
 	m := newWatcher(t, nil)
 	finished := make(chan error, 1)
 	ratings := make(chan struct{}, 1)
-	progress := Progress{Rating: func(int64, time.Duration) {
+	progress := Progress{Rating: func(int64, db.WorkStats, bool) {
 		select {
 		case ratings <- struct{}{}:
 		default:
 		}
-	}, History: func(int64) {}}
+	}, History: func(int64, bool) {}}
 	go func() { finished <- m.Run(ctx, client, nil, progress) }()
 	select {
 	case <-rpc.started:

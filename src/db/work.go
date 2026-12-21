@@ -23,6 +23,9 @@ func setupWork(db *sql.DB) error {
   chatId INTEGER NOT NULL, afterID INTEGER NOT NULL, beforeID INTEGER NOT NULL,
   started INTEGER NOT NULL DEFAULT (unixepoch()),
   PRIMARY KEY(chatId,afterID));
+ CREATE TABLE IF NOT EXISTS history_progress (
+  chatId INTEGER PRIMARY KEY, advanced INTEGER NOT NULL);
+ INSERT OR IGNORE INTO history_progress SELECT chatId,unixepoch() FROM history_pages;
  CREATE INDEX IF NOT EXISTS messages_chat_reply ON messages(chatId,replyTo);
  CREATE INDEX IF NOT EXISTS messages_chat_id ON messages(chatId,id);
  `)
@@ -85,14 +88,7 @@ func AdvancePage(db *sql.DB, chat int64, p HistoryPage, newest, oldest int) erro
 	defer func() { _ = tx.Rollback() }()
 	switch {
 	case p.Before == 0:
-		if newest > p.After {
-			if _, err = tx.Exec(`UPDATE history_head SET newest=? WHERE chatId=?`, newest, chat); err != nil {
-				return err
-			}
-		}
-		if oldest > p.After+1 {
-			_, err = tx.Exec(`INSERT INTO history_pages(chatId,afterID,beforeID) VALUES(?,?,?)`, chat, p.After, oldest)
-		}
+		err = advanceHead(tx, chat, p.After, newest, oldest)
 	case oldest <= p.After+1:
 		_, err = tx.Exec(`DELETE FROM history_pages WHERE chatId=? AND afterID=?`, chat, p.After)
 	default:
@@ -101,7 +97,27 @@ func AdvancePage(db *sql.DB, chat int64, p HistoryPage, newest, oldest int) erro
 	if err != nil {
 		return errors.Wrap(err, "checkpoint history page")
 	}
+	// Polling the head (including discovering a new gap) is not backfill progress.
+	if p.Before != 0 {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO history_progress VALUES(?,unixepoch())`, chat); err != nil {
+			return errors.Wrap(err, "record history progress")
+		}
+	}
 	return tx.Commit()
+}
+
+func advanceHead(tx *sql.Tx, chat int64, after, newest, oldest int) error {
+	if newest <= after {
+		return nil
+	}
+	if _, err := tx.Exec(`UPDATE history_head SET newest=? WHERE chatId=?`, newest, chat); err != nil {
+		return err
+	}
+	if oldest > after+1 {
+		_, err := tx.Exec(`INSERT INTO history_pages(chatId,afterID,beforeID) VALUES(?,?,?)`, chat, after, oldest)
+		return err
+	}
+	return nil
 }
 
 func DueRatings(db *sql.DB, chat int64, now, cutoff time.Time, recent bool) ([]Message, error) {
@@ -135,9 +151,23 @@ func HoldHistorical(db *sql.DB, msg Message, rating int) (bool, error) {
 	return n > 0, err
 }
 
-func Lag(db *sql.DB, chat int64) (time.Duration, error) {
-	var lag int64
-	err := db.QueryRow(`SELECT max(0,unixepoch()-coalesce(min(t),unixepoch())) FROM (
- SELECT min(due) AS t FROM rating_queue WHERE chatId=? UNION ALL SELECT min(started) FROM history_pages WHERE chatId=?)`, chat, chat).Scan(&lag)
-	return time.Duration(lag) * time.Second, err
+type WorkStats struct {
+	LiveDue         int64
+	HistoryStarted  int64
+	HistoryAdvanced int64
+	PendingIDs      int64
+}
+
+// Classify ratings at their due time so an overdue live post cannot age out of
+// the alert. ID ranges include deleted and service messages, not just posts.
+func ReadWorkStats(db *sql.DB, chat int64, narrow time.Duration) (WorkStats, error) {
+	var stats WorkStats
+	err := db.QueryRow(`SELECT
+ (SELECT coalesce(min(q.due),0) FROM rating_queue q JOIN messages m
+  ON m.chatId=q.chatId AND m.id=q.messageId
+  WHERE q.chatId=?1 AND q.due<=unixepoch() AND unixepoch(m.sentDate)>=q.due-?2),
+ coalesce(min(started),0),coalesce(max(advanced),0),coalesce(sum(beforeID-afterID-1),0)
+ FROM history_pages LEFT JOIN history_progress USING(chatId) WHERE chatId=?1`,
+		chat, int64(narrow/time.Second)).Scan(&stats.LiveDue, &stats.HistoryStarted, &stats.HistoryAdvanced, &stats.PendingIDs)
+	return stats, err
 }
