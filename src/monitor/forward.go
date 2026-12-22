@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/go-faster/errors"
@@ -24,7 +25,7 @@ func destinationKey(peer tg.InputPeerClass) string {
 	}
 }
 
-func (m Monitor) forward(chat db.Chat, msg db.Message) error {
+func (m Monitor) forward(ctx context.Context, chat db.Chat, msg db.Message, score, threshold int) error {
 	noQuote := true
 	for _, id := range m.options.NoQuoteWhitelist {
 		if id == msg.FwdFromChannel || id == msg.FwdFromUser || id == msg.UserID {
@@ -40,22 +41,22 @@ func (m Monitor) forward(chat db.Chat, msg db.Message) error {
 		}
 		keys = append(keys, key)
 	}
-	deliveries, err := db.QueueDeliveries(m.db, msg, keys, noQuote)
+	deliveries, err := db.QueueDeliveries(m.db, msg, keys, noQuote, categoryOf(msg).String(), score, threshold)
 	if err != nil {
-		return errors.Wrap(err, "queueing deliveries")
+		return errors.Errorf("queueing deliveries: %w", err)
 	}
-	return m.deliver(chat, deliveries)
+	return m.deliver(ctx, chat, deliveries)
 }
 
-func (m Monitor) resumeDeliveries(chat db.Chat) error {
+func (m Monitor) resumeDeliveries(ctx context.Context, chat db.Chat) error {
 	deliveries, err := db.PendingDeliveries(m.db, chat.ID)
 	if err != nil {
-		return errors.Wrap(err, "loading pending deliveries")
+		return errors.Errorf("loading pending deliveries: %w", err)
 	}
-	return m.deliver(chat, deliveries)
+	return m.deliver(ctx, chat, deliveries)
 }
 
-func (m Monitor) deliver(chat db.Chat, deliveries []db.Delivery) error {
+func (m Monitor) deliver(ctx context.Context, chat db.Chat, deliveries []db.Delivery) error {
 	peers := make(map[string]tg.InputPeerClass)
 	for _, peer := range m.options.Chats.Destinations {
 		peers[destinationKey(peer)] = peer
@@ -67,13 +68,29 @@ func (m Monitor) deliver(chat db.Chat, deliveries []db.Delivery) error {
 			failures = append(failures, errors.Errorf("pending destination %s is no longer configured", d.Destination))
 			continue
 		}
-		err := m.bot.ForwardMessages(chat, peer, d.Messages, d.RandomIDs, d.NoQuote)
-		if err == nil {
-			err = db.CompleteDelivery(m.db, d)
-		}
-		if err != nil {
-			failures = append(failures, errors.Wrapf(err, "forwarding %d/%d to %s", chat.ID, d.Messages[0].ID, d.Destination))
+		if err := m.sendDelivery(ctx, chat, peer, d); err != nil {
+			failures = append(failures, errors.Errorf("forwarding %d/%d to %s: %w", chat.ID, d.Messages[0].ID, d.Destination, err))
 		}
 	}
 	return errors.Join(failures...)
+}
+
+func (m Monitor) sendDelivery(ctx context.Context, chat db.Chat, peer tg.InputPeerClass, d db.Delivery) error {
+	if d.Category == "" {
+		// Deliveries queued before stats tracking only have the source message.
+		msg, err := db.GetMessage(m.db, chat.ID, d.Messages[0].ID)
+		if err != nil {
+			return errors.Errorf("loading pending message: %w", err)
+		}
+		d.Category = categoryOf(msg).String()
+	}
+	ids, err := m.bot.ForwardMessages(ctx, chat, peer, d.Messages, d.RandomIDs, d.NoQuote)
+	if err != nil {
+		return err
+	}
+	var channelID int64
+	if channel, ok := peer.(*tg.InputPeerChannel); ok {
+		channelID = channel.ChannelID
+	}
+	return db.CompleteDelivery(m.db, d, channelID, ids)
 }

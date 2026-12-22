@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/go-faster/errors"
@@ -8,8 +9,8 @@ import (
 	"github.com/sleroq/reactor/src/db"
 )
 
-func (b *Bot) GetMessageText(chat tg.InputChannel, msgID int) (string, error) {
-	messages, err := b.api.ChannelsGetMessages(b.ctx, &tg.ChannelsGetMessagesRequest{
+func (b *Bot) GetMessageText(ctx context.Context, chat tg.InputChannel, msgID int) (string, error) {
+	messages, err := b.api.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
 		Channel: &tg.InputChannel{ChannelID: chat.ChannelID, AccessHash: chat.AccessHash},
 		ID:      []tg.InputMessageClass{&tg.InputMessageID{ID: msgID}},
 	})
@@ -23,11 +24,11 @@ func (b *Bot) GetMessageText(chat tg.InputChannel, msgID int) (string, error) {
 	}
 	items := result.GetMessages()
 	if len(items) == 0 {
-		return "", errors.Wrapf(db.ErrMessageGone, "message %d missing", msgID)
+		return "", errors.Errorf("message %d missing: %w", msgID, db.ErrMessageGone)
 	}
 	switch msg := items[0].(type) {
 	case *tg.MessageEmpty:
-		return "", errors.Wrapf(db.ErrMessageGone, "message %d empty", msgID)
+		return "", errors.Errorf("message %d empty: %w", msgID, db.ErrMessageGone)
 	case *tg.Message:
 		return msg.Message, nil
 	default:
@@ -35,18 +36,18 @@ func (b *Bot) GetMessageText(chat tg.InputChannel, msgID int) (string, error) {
 	}
 }
 
-func (b *Bot) GetMessages(chatID, accessHash int64, messageIDs []int) ([]tg.MessageClass, error) {
+func (b *Bot) GetMessages(ctx context.Context, chatID, accessHash int64, messageIDs []int) ([]tg.MessageClass, error) {
 	ids := make([]tg.InputMessageClass, 0, len(messageIDs))
 	for _, messageID := range messageIDs {
 		ids = append(ids, &tg.InputMessageID{ID: messageID})
 	}
 
-	messages, err := b.api.ChannelsGetMessages(b.ctx, &tg.ChannelsGetMessagesRequest{
+	messages, err := b.api.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
 		Channel: &tg.InputChannel{ChannelID: chatID, AccessHash: accessHash},
 		ID:      ids,
 	})
 	if err != nil {
-		return nil, errors.Wrap(err, "getting channel messages from telegram")
+		return nil, errors.Errorf("getting channel messages from telegram: %w", err)
 	}
 
 	switch messages := messages.(type) {

@@ -95,12 +95,12 @@ func AdvancePage(db *sql.DB, chat int64, p HistoryPage, newest, oldest int) erro
 		_, err = tx.Exec(`UPDATE history_pages SET beforeID=? WHERE chatId=? AND afterID=?`, oldest, chat, p.After)
 	}
 	if err != nil {
-		return errors.Wrap(err, "checkpoint history page")
+		return errors.Errorf("checkpoint history page: %w", err)
 	}
 	// Polling the head (including discovering a new gap) is not backfill progress.
 	if p.Before != 0 {
 		if _, err := tx.Exec(`INSERT OR REPLACE INTO history_progress VALUES(?,unixepoch())`, chat); err != nil {
-			return errors.Wrap(err, "record history progress")
+			return errors.Errorf("record history progress: %w", err)
 		}
 	}
 	return tx.Commit()

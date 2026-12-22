@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -38,7 +40,7 @@ func telegramMessage(msg *tg.Message, chatID int64) (Message, error) {
 	}
 	userID, err := SignedPeerID(sender)
 	if err != nil {
-		return Message{}, errors.Wrap(err, "identifying message sender")
+		return Message{}, errors.Errorf("identifying message sender: %w", err)
 	}
 
 	var fwdFromUser int64
@@ -101,7 +103,7 @@ func SaveMessage(msg *tg.Message, chatID int64, db *sql.DB) (Message, error) {
 
 	tx, err := db.Begin()
 	if err != nil {
-		return Message{}, errors.Wrap(err, "starting message save")
+		return Message{}, errors.Errorf("starting message save: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -116,17 +118,22 @@ func SaveMessage(msg *tg.Message, chatID int64, db *sql.DB) (Message, error) {
 		message.FwdFromUser, message.FwdFromChannel, message.WithPhoto,
 		message.UserID, message.Body, message.GroupedID)
 	if err != nil {
-		return Message{}, errors.Wrap(err, "saving message to database")
+		return Message{}, errors.Errorf("saving message to database: %w", err)
 	}
 
 	// Only new or repaired messages need a rating pass, not unchanged replays.
 	_, err = tx.Exec(`insert or ignore into rating_queue(chatId, messageId)
 		select ?, ? where changes() > 0`, chatID, msg.ID)
 	if err != nil {
-		return Message{}, errors.Wrap(err, "queueing message for rating")
+		return Message{}, errors.Errorf("queueing message for rating: %w", err)
+	}
+	if message.GroupedID != 0 {
+		if err := rekeyAlbum(tx, message); err != nil {
+			return Message{}, errors.Errorf("updating album stats: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return Message{}, errors.Wrap(err, "committing message save")
+		return Message{}, errors.Errorf("committing message save: %w", err)
 	}
 
 	return message, nil
@@ -141,7 +148,7 @@ func UpdateMessageBody(db *sql.DB, msg Message) error {
 	`, msg.Body, msg.ID, msg.ChatID)
 
 	if err != nil {
-		return errors.Wrap(err, "updating message body")
+		return errors.Errorf("updating message body: %w", err)
 	}
 
 	return nil
@@ -155,37 +162,14 @@ func insertReaction(db interface {
 	Exec(string, ...any) (sql.Result, error)
 }, reaction Reaction) error {
 	_, err := db.Exec(`
-		insert into reactions (
-            chatId,
-			messageId,
-			userId,
-			emoticon,
-			documentId,
-			sentDate,
-			flags,
-			big
-		) values (
-		    :chatID,
-		    :messageID,
-		    :userID,
-			:emoticon,
-		    :documentID,
-			:sentDate,
-			:flags,
-			:big
-		)`,
-		reaction.ChatID,
-		reaction.MessageID,
-		reaction.UserID,
-		reaction.Emoticon,
-		reaction.DocumentID,
-		reaction.SentDate,
-		reaction.Flags,
-		reaction.Big,
+		insert into reactions (chatId, messageId, userId, emoticon, documentId, sentDate, flags, big, paidStars)
+ values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		reaction.ChatID, reaction.MessageID, reaction.UserID, reaction.Emoticon, reaction.DocumentID,
+		reaction.SentDate, reaction.Flags, reaction.Big, reaction.PaidStars,
 	)
 
 	if err != nil {
-		return errors.Wrap(err, "inserting new reaction")
+		return errors.Errorf("inserting new reaction: %w", err)
 	}
 
 	return nil
@@ -223,13 +207,13 @@ func ScanMessageRows(rows *sql.Rows) ([]Message, error) {
 			&message.GroupedID,
 		)
 		if err != nil {
-			return nil, errors.Wrap(err, "scanning message row")
+			return nil, errors.Errorf("scanning message row: %w", err)
 		}
 
 		messages = append(messages, message)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, errors.Wrap(err, "iterating message rows")
+		return nil, errors.Errorf("iterating message rows: %w", err)
 	}
 
 	return messages, nil
@@ -243,12 +227,12 @@ func GetMessage(db *sql.DB, chatID int64, msgID int) (Message, error) {
 			and chatId = :chatID
 	`, msgID, chatID)
 	if err != nil {
-		return Message{}, errors.Wrap(err, "getting message replies")
+		return Message{}, errors.Errorf("getting message replies: %w", err)
 	}
 
 	messages, err := ScanMessageRows(msgRows)
 	if err != nil {
-		return Message{}, errors.Wrap(err, "scanning message rows")
+		return Message{}, errors.Errorf("scanning message rows: %w", err)
 	}
 
 	if len(messages) > 0 {
@@ -266,7 +250,7 @@ func GetReplies(db *sql.DB, chatID int64, replyTo int) ([]Message, error) {
 			and chatId = :chatID
 	`, replyTo, chatID)
 	if err != nil {
-		return nil, errors.Wrap(err, "getting message replies")
+		return nil, errors.Errorf("getting message replies: %w", err)
 	}
 
 	return ScanMessageRows(msgRows)
@@ -280,32 +264,29 @@ func GetMessagesBetween(db *sql.DB, chatID int64, start, end time.Time) ([]Messa
 			and chatId = :chatID
 	`, start, end, chatID)
 	if err != nil {
-		return nil, errors.Wrap(err, "getting messages in date range")
+		return nil, errors.Errorf("getting messages in date range: %w", err)
 	}
 
 	return ScanMessageRows(msgRows)
 }
 
+const selectReactions = `SELECT r.chatId, r.messageId, r.userId, coalesce(r.emoticon,''), coalesce(r.documentId,0),
+ r.sentDate, r.flags, r.big, r.paidStars FROM reactions r `
+
 func GetReactionsForMessagesBetween(db *sql.DB, chatID int64, start, end time.Time) ([]Reaction, error) {
-	rows, err := db.Query(`
-		select
-			r.chatId,
-			r.messageId,
-			r.userId,
-			r.emoticon,
-			r.documentId,
-			r.sentDate,
-			r.flags,
-			r.big
-		from reactions r
+	rows, err := db.Query(selectReactions+`
 		join messages m on m.id = r.messageId and m.chatId = r.chatId
 		where m.chatId = :chatID
 			and m.sentDate >= :startDate
 			and m.sentDate <= :endDate
 	`, chatID, start, end)
 	if err != nil {
-		return nil, errors.Wrap(err, "querying reactions in message date range")
+		return nil, errors.Errorf("querying reactions in message date range: %w", err)
 	}
+	return scanReactions(rows)
+}
+
+func scanReactions(rows *sql.Rows) ([]Reaction, error) {
 	defer func() { _ = rows.Close() }()
 
 	var reactions []Reaction
@@ -320,13 +301,14 @@ func GetReactionsForMessagesBetween(db *sql.DB, chatID int64, start, end time.Ti
 			&reaction.SentDate,
 			&reaction.Flags,
 			&reaction.Big,
+			&reaction.PaidStars,
 		); err != nil {
-			return nil, errors.Wrap(err, "scanning reaction in message date range")
+			return nil, errors.Errorf("scanning reaction in message date range: %w", err)
 		}
 		reactions = append(reactions, reaction)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, errors.Wrap(err, "iterating reactions in message date range")
+		return nil, errors.Errorf("iterating reactions in message date range: %w", err)
 	}
 	return reactions, nil
 }
@@ -341,63 +323,26 @@ func GetRepliesForMessagesBetween(db *sql.DB, chatID int64, start, end time.Time
 			and parent.sentDate <= :endDate
 	`, chatID, start, end)
 	if err != nil {
-		return nil, errors.Wrap(err, "getting replies in parent message date range")
+		return nil, errors.Errorf("getting replies in parent message date range: %w", err)
 	}
 	return ScanMessageRows(rows)
 }
 
 func GetSavedReactions(db *sql.DB, chatID int64, messageID int) ([]Reaction, error) {
-	rows, err := db.Query(`
-		select
-		    chatId,
-			messageId,
-			userId,
-			emoticon,
-			documentId,
-			sentDate,
-			flags,
-			big
-		from reactions
+	rows, err := db.Query(selectReactions+`
 		where chatId = :chatID
 		    and messageId = :messageID
 	`, chatID, messageID)
 	if err != nil {
-		return nil, errors.Wrap(err, "querying reactions for message")
+		return nil, errors.Errorf("querying reactions for message: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-
-	var reactions []Reaction
-	for rows.Next() {
-		var reaction Reaction
-		err = rows.Scan(
-			&reaction.ChatID,
-			&reaction.MessageID,
-			&reaction.UserID,
-			&reaction.Emoticon,
-			&reaction.DocumentID,
-			&reaction.SentDate,
-			&reaction.Flags,
-			&reaction.Big,
-		)
-		if err != nil {
-			return nil, errors.Wrap(err, "scanning result")
-		}
-
-		reactions = append(reactions, reaction)
-	}
-
-	err = rows.Err()
-	if err != nil {
-		return nil, errors.Wrap(err, "querying reactions row for a message")
-	}
-
-	return reactions, nil
+	return scanReactions(rows)
 }
 
 func SaveChat(channel *tg.Channel, db *sql.DB) error {
 	body, err := json.Marshal(channel)
 	if err != nil {
-		return errors.Wrap(err, "marshalling chat data")
+		return errors.Errorf("marshalling chat data: %w", err)
 	}
 
 	_, err = db.Exec(`
@@ -415,7 +360,7 @@ func SaveChat(channel *tg.Channel, db *sql.DB) error {
 			updatedAt = datetime('now')
 	`, channel.ID, channel.AccessHash, body)
 	if err != nil {
-		return errors.Wrap(err, "saving chat to database")
+		return errors.Errorf("saving chat to database: %w", err)
 	}
 
 	return nil
@@ -450,25 +395,57 @@ type Reaction struct {
 	UserID     int64
 	Emoticon   string
 	DocumentID int64
+	PaidStars  int
 	SentDate   time.Time
 	Flags      bin.Fields
 	Big        bool
 }
 
 func SetupDB() (*sql.DB, error) {
-	db, err := sql.Open("sqlite3", "./reactor.db")
+	return SetupDBAt("./reactor.db")
+}
+
+// Connection-local pragmas must be applied on every connection, including
+// replacements opened by database/sql after cancellation.
+func openSQLite(path, options string) (*sql.DB, error) {
+	if path != ":memory:" {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, err
+		}
+		path = (&url.URL{Scheme: "file", Path: abs}).String()
+	}
+	return sql.Open("sqlite3", path+"?_busy_timeout=5000&"+options)
+}
+
+func OpenReadOnly(path string) (*sql.DB, error) {
+	db, err := openSQLite(path, "mode=ro&_query_only=on")
 	if err != nil {
-		return nil, errors.Wrap(err, "opening sqlite database")
+		return nil, err
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, errors.Errorf("opening read-only database: %w", err)
+	}
+	return db, nil
+}
+
+func SetupDBAt(path string) (*sql.DB, error) {
+	db, err := openSQLite(path, "_journal_mode=WAL&_synchronous=NORMAL")
+	if err != nil {
+		return nil, errors.Errorf("opening sqlite database: %w", err)
 	}
 
-	defer func() {
-		if err != nil {
-			_ = db.Close()
-		}
-	}()
 	db.SetMaxOpenConns(1)
+	if err := setupSchema(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
+}
 
-	_, err = db.Exec(`
+func setupSchema(db *sql.DB) error {
+	_, err := db.Exec(`
 		create table if not exists chats (
 			id integer not null primary key,
 			updatedAt datetime default (datetime('now')),
@@ -478,7 +455,7 @@ func SetupDB() (*sql.DB, error) {
 		);
 	`)
 	if err != nil {
-		return nil, errors.Wrap(err, "creating chats table")
+		return errors.Errorf("creating chats table: %w", err)
 	}
 
 	_, err = db.Exec(`
@@ -498,19 +475,33 @@ func SetupDB() (*sql.DB, error) {
 			primary key (id, chatId),
 			foreign key(chatId) references chats(id)
 		);
-	`)
-	if err != nil {
-		return nil, errors.Wrap(err, "creating messages table")
-	}
-	_, err = db.Exec(`
 		create index if not exists messages_chat_sent_date
 		on messages(chatId, sentDate);
 	`)
 	if err != nil {
-		return nil, errors.Wrap(err, "creating messages history index")
+		return errors.Errorf("creating messages table and index: %w", err)
 	}
 
-	_, err = db.Exec(`
+	if err := setupReactions(db); err != nil {
+		return err
+	}
+	if err := setupWork(db); err != nil {
+		return errors.Errorf("creating monitor tables: %w", err)
+	}
+	if err := SetupDeliveries(db); err != nil {
+		return errors.Errorf("creating delivery tables: %w", err)
+	}
+	if err := setupStats(db); err != nil {
+		return errors.Errorf("creating stats tables: %w", err)
+	}
+	if err := setupScores(db); err != nil {
+		return errors.Errorf("creating score tables: %w", err)
+	}
+	return nil
+}
+
+func setupReactions(db *sql.DB) error {
+	_, err := db.Exec(`
 		create table if not exists reactions (
 			messageId integer not null,
 			chatId integer not null,
@@ -520,27 +511,30 @@ func SetupDB() (*sql.DB, error) {
 			sentDate datetime not null,
 			flags integer not null,
 			big integer not null,
+			paidStars integer not null default 0,
 			foreign key(messageId, chatId) references messages(id, chatId)
 		);
-	`)
-	if err != nil {
-		return nil, errors.Wrap(err, "creating reactions table")
-	}
-	_, err = db.Exec(`
 		create index if not exists reactions_chat_message
 		on reactions(chatId, messageId);
 	`)
 	if err != nil {
-		return nil, errors.Wrap(err, "creating reactions message index")
+		return errors.Errorf("creating reactions table and index: %w", err)
 	}
+	if err = migratePaidStars(db); err != nil {
+		return errors.Errorf("migrating paid reactions: %w", err)
+	}
+	return nil
+}
 
-	if err = setupWork(db); err != nil {
-		return nil, errors.Wrap(err, "creating monitor tables")
+func migratePaidStars(db *sql.DB) error {
+	var exists bool
+	const query = `SELECT EXISTS(SELECT 1 FROM pragma_table_info('reactions') WHERE name = 'paidStars' COLLATE NOCASE)`
+	err := db.QueryRow(query).Scan(&exists)
+	if err != nil || exists {
+		return err
 	}
-	if err = SetupDeliveries(db); err != nil {
-		return nil, errors.Wrap(err, "creating delivery tables")
-	}
-	return db, nil
+	_, err = db.Exec(`ALTER TABLE reactions ADD COLUMN paidStars INTEGER NOT NULL DEFAULT 0`)
+	return err
 }
 
 func SyncPeerReactions(botdb *sql.DB, old, new []Reaction) (err error) {
@@ -554,12 +548,12 @@ func SyncPeerReactions(botdb *sql.DB, old, new []Reaction) (err error) {
 
 	tx, err := botdb.Begin()
 	if err != nil {
-		return errors.Wrap(err, "starting reaction sync")
+		return errors.Errorf("starting reaction sync: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	_, err = tx.Exec(`delete from reactions where chatId = ? and messageId = ?`, target.ChatID, target.MessageID)
 	if err != nil {
-		return errors.Wrap(err, "clearing previous reactions")
+		return errors.Errorf("clearing previous reactions: %w", err)
 	}
 	for _, reaction := range new {
 		if err := insertReaction(tx, reaction); err != nil {
@@ -605,7 +599,7 @@ func GetOnlySavedChats(sources []tg.InputPeerChannel, db *sql.DB) ([]Chat, error
 
 	chatRows, err := db.Query(query)
 	if err != nil {
-		return nil, errors.Wrap(err, "querying chats")
+		return nil, errors.Errorf("querying chats: %w", err)
 	}
 	defer func() {
 		_ = chatRows.Close()
@@ -623,19 +617,19 @@ func GetOnlySavedChats(sources []tg.InputPeerChannel, db *sql.DB) ([]Chat, error
 			&body,
 		)
 		if err != nil {
-			return nil, errors.Wrap(err, "scanning result")
+			return nil, errors.Errorf("scanning result: %w", err)
 		}
 
 		err = json.Unmarshal([]byte(body), &chat.Body)
 		if err != nil {
-			return nil, errors.Wrap(err, "unmarshalling result")
+			return nil, errors.Errorf("unmarshalling result: %w", err)
 		}
 
 		chats = append(chats, chat)
 	}
 
 	if err := chatRows.Err(); err != nil {
-		return nil, errors.Wrap(err, "iterating chats")
+		return nil, errors.Errorf("iterating chats: %w", err)
 	}
 
 	return chats, nil

@@ -2,18 +2,18 @@ package monitor
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"sync"
 	"time"
 
-	"github.com/go-faster/errors"
 	"github.com/gotd/contrib/middleware/floodwait"
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 )
 
-var errDeferred = errors.New("Telegram method cooling down")
+var errDeferred = errors.New("telegram method cooling down")
 
 // Monitor work is durable. Defer a throttled method until its deadline instead
 // of tying up the worker (and its watchdog) sleeping inside a Telegram call.
@@ -74,8 +74,12 @@ func (r *monitorRPC) Invoke(ctx context.Context, input bin.Encoder, output bin.D
 
 // An unrelated failure in a joined batch must still count toward escalation.
 func onlyDeferred(err error) bool {
-	var batch interface{ Unwrap() []error }
-	if !errors.As(err, &batch) {
+	type batchError interface {
+		error
+		Unwrap() []error
+	}
+	batch, ok := errors.AsType[batchError](err)
+	if !ok {
 		return errors.Is(err, errDeferred)
 	}
 	parts := batch.Unwrap()

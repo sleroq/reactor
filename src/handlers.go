@@ -10,6 +10,7 @@ import (
 	"github.com/gotd/contrib/pebble"
 	"github.com/gotd/contrib/storage"
 	"github.com/gotd/td/tg"
+	"github.com/sleroq/reactor/src/bot"
 	"github.com/sleroq/reactor/src/db"
 	"github.com/sleroq/reactor/src/monitor"
 	"go.uber.org/zap"
@@ -28,37 +29,28 @@ func ChannelMessageHandler(message tg.MessageClass, sources []tg.InputPeerChanne
 	return err
 }
 
-type CommandHandlerContext struct {
-	ctx      context.Context
-	u        tg.MessageClass
+type commandHandler struct {
 	peerDB   *pebble.PeerStorage
 	watcher  *monitor.Monitor
-	bot      commandBot
+	bot      *bot.Bot
 	username string
 }
 
-// commandBot is the subset of Telegram operations needed by command handlers.
-type commandBot interface {
-	ReplyHelp(tg.InputPeerClass, int) error
-	ReplyRating(tg.InputPeerClass, int, int, int) error
-	ReplyToPeer(tg.InputPeerClass, int, string) error
-}
-
-func CommandMessageHandler(req CommandHandlerContext, options Options, logger *zap.SugaredLogger) (err error) {
-	msg, ok := req.u.(*tg.Message)
+func (h commandHandler) handle(ctx context.Context, update tg.MessageClass, options Options, logger *zap.SugaredLogger) error {
+	msg, ok := update.(*tg.Message)
 	if !ok {
 		return nil
 	}
 
-	command := commandName(msg.Message, req.username)
+	command := commandName(msg.Message, h.username)
 	if command == "" {
 		return nil
 	}
 	logger.Infow("Handling command", "command", command, "text", msg.Message, "peer", fmt.Sprintf("%T", msg.GetPeerID()))
 
-	p, err := storage.FindPeer(req.ctx, req.peerDB, msg.GetPeerID())
+	p, err := storage.FindPeer(ctx, h.peerDB, msg.GetPeerID())
 	if err != nil {
-		return errors.Wrap(err, "finding peer")
+		return errors.Errorf("finding peer: %w", err)
 	}
 
 	if p.Channel == nil {
@@ -70,10 +62,10 @@ func CommandMessageHandler(req CommandHandlerContext, options Options, logger *z
 	}
 
 	switch command {
-	case "r":
-		return ratingCmd(req, msg, p.Channel, logger)
+	case "r", "e", "explain":
+		return h.ratingCmd(ctx, msg, p.Channel, logger, command != "r")
 	case "help":
-		return req.bot.ReplyHelp(&tg.InputPeerChannel{
+		return h.bot.ReplyHelp(ctx, &tg.InputPeerChannel{
 			ChannelID:  p.Channel.ID,
 			AccessHash: p.Channel.AccessHash,
 		}, msg.ID)
@@ -92,7 +84,7 @@ func monitorsChannel(chats []tg.InputPeerChannel, channelID int64) bool {
 	return false
 }
 
-func ratingCmd(req CommandHandlerContext, msg *tg.Message, channel *tg.Channel, logger *zap.SugaredLogger) (err error) {
+func (h commandHandler) ratingCmd(ctx context.Context, msg *tg.Message, channel *tg.Channel, logger *zap.SugaredLogger, explain bool) error {
 	if msg.ReplyTo == nil {
 		return nil
 	}
@@ -108,28 +100,28 @@ func ratingCmd(req CommandHandlerContext, msg *tg.Message, channel *tg.Channel, 
 		return fmt.Errorf("unexpected reply type: %T", v)
 	}
 
-	if reply.ReplyToMsgID != 0 {
-		rating, threshold, ratingErr := req.watcher.MessageRating(channel.ID, reply.ReplyToMsgID)
-		if ratingErr != nil {
-			if errors.Is(ratingErr, sql.ErrNoRows) {
-				return req.bot.ReplyToPeer(&tg.InputPeerChannel{
-					ChannelID:  channel.ID,
-					AccessHash: channel.AccessHash,
-				}, msg.ID, "404")
-			}
-			return errors.Wrap(ratingErr, "getting message rating")
+	if reply.ReplyToMsgID == 0 {
+		return nil
+	}
+	peer := &tg.InputPeerChannel{ChannelID: channel.ID, AccessHash: channel.AccessHash}
+	var err error
+	if explain {
+		var detail monitor.RatingExplanation
+		detail, err = h.watcher.ExplainMessageRating(ctx, channel.ID, reply.ReplyToMsgID)
+		if err == nil {
+			return h.bot.ReplyExplain(ctx, peer, msg.ID, formatExplanation(detail))
 		}
-
-		replyErr := req.bot.ReplyRating(&tg.InputPeerChannel{
-			ChannelID:  channel.ID,
-			AccessHash: channel.AccessHash,
-		}, msg.ID, rating, threshold)
-		if replyErr != nil {
-			return errors.Wrap(replyErr, "replying with message rating")
+	} else {
+		var rating, threshold int
+		rating, threshold, err = h.watcher.MessageRating(ctx, channel.ID, reply.ReplyToMsgID)
+		if err == nil {
+			return h.bot.ReplyRating(ctx, peer, msg.ID, rating, threshold)
 		}
 	}
-
-	return nil
+	if errors.Is(err, sql.ErrNoRows) {
+		return h.bot.ReplyToPeer(ctx, peer, msg.ID, "404")
+	}
+	return errors.Errorf("getting message rating: %w", err)
 }
 
 func commandName(text, username string) string {
@@ -139,7 +131,7 @@ func commandName(text, username string) string {
 	}
 
 	command := strings.ToLower(parts[0])
-	for _, name := range []string{"r", "help"} {
+	for _, name := range []string{"r", "e", "explain", "help"} {
 		if command == "/"+name || username != "" && command == "/"+name+"@"+strings.ToLower(username) {
 			return name
 		}

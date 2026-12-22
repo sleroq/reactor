@@ -49,24 +49,27 @@ func TestFloodWaitDefersOnlyLimitedMethod(t *testing.T) {
 			}
 			return nil
 		})))
+
 		err := waiter.Run(t.Context(), func(ctx context.Context) error {
 			m := Monitor{logger: zap.NewNop().Sugar()}
 			failures := make(map[int64]int)
 			req := &tg.MessagesGetMessagesReactionsRequest{}
+
 			for range 9 {
 				err := rpc.Invoke(ctx, req, nil)
 				if !errors.Is(err, errDeferred) {
 					return errors.Errorf("expected cooldown, got %v", err)
 				}
-				batch := errors.Join(errors.Wrap(err, "rating"), errDeferred)
+				batch := errors.Join(errors.Errorf("rating: %w", err), errDeferred)
 				if fatal := m.checkFailure(10, "rating", failures, batch); fatal != nil {
 					return fatal
 				}
 				if err := rpc.Invoke(ctx, &tg.MessagesGetHistoryRequest{}, nil); err != nil {
-					return errors.Wrap(err, "unrelated method blocked")
+					return errors.Errorf("unrelated method blocked: %w", err)
 				}
 				time.Sleep(passDelay)
 			}
+
 			if failures[10] != 0 {
 				return errors.Errorf("during wait: failures=%d", failures[10])
 			}

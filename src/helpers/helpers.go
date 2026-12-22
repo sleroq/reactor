@@ -2,21 +2,41 @@ package helpers
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/tg"
 	"github.com/sleroq/reactor/src/db"
 )
 
+const PaidReactionEmoticon = "⭐"
+
+func PaidReactionPoints(stars int) int {
+	if stars <= 1 {
+		return 12
+	}
+	return 10 + min(8, 2+int(math.Round(2*math.Log2(float64(stars)))))
+}
+
+func IsContextDependentEmoji(emoticon string) bool {
+	switch NormalizeEmoji(emoticon) {
+	case "😭", "😢", "💔", "💀", "😨", "😱", "🤯", "🌚", "🗿":
+		return true
+	}
+	return false
+}
+
 var ratingTable = map[string]int{
 	"❤":     9,
 	"👍":     8,
 	"🤯":     4,
 	"🥰":     9,
-	"😢":     -6,
+	"😢":     -5,
 	"🍓":     6,
 	"🔥":     9,
 	"❤‍🔥":   10,
@@ -37,22 +57,22 @@ var ratingTable = map[string]int{
 	"🎉":     9,
 	"🤩":     9,
 	"🤮":     -10,
-	"💩":     -6,
+	"💩":     -9,
 	"🙏":     5,
 	"👌":     7,
 	"🕊":     6,
-	"🤡":     -3,
+	"🤡":     -7,
 	"🥱":     -6,
 	"🥴":     -2,
 	"🐳":     5,
-	"🌚":     -2,
+	"🌚":     -1,
 	"🌭":     4,
 	"😆":     9,
 	"🤣":     9,
 	"⚡️":    6,
 	"🍌":     5,
 	"🏆":     9,
-	"💔":     -8,
+	"💔":     -6,
 	"🖕":     -10,
 	"🤨":     -1,
 	"😐":     -3,
@@ -90,16 +110,30 @@ var ratingTable = map[string]int{
 }
 
 var positiveReplyPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)^сукаa+`),
-	regexp.MustCompile(`(?i)^я`),
+	regexp.MustCompile(`(?i)^сука+$`),
+	regexp.MustCompile(`(?i)^я[.!]*$`),
 	regexp.MustCompile(`(?i)^\++$`),
-	regexp.MustCompile(`(?i)^(плюс)+`),
+	regexp.MustCompile(`(?i)^(плюс)+$`),
 }
 
+// NormalizeEmoji strips Unicode variation selector U+FE0F so equivalent forms
+// like "⚡" and "⚡️" or "❤" and "❤️" share one lookup key.
+func NormalizeEmoji(emoticon string) string {
+	return strings.ReplaceAll(strings.TrimSpace(emoticon), "\ufe0f", "")
+}
+
+var normalizedRatingTable = func() map[string]int {
+	out := make(map[string]int, len(ratingTable))
+	for k, v := range ratingTable {
+		out[NormalizeEmoji(k)] = v
+	}
+	return out
+}()
+
 // ReactionPositivity returns rating on scale from -10 to 10
-// for any of Telegram reaction emojis
+// for any of Telegram reaction emojis.
 func ReactionPositivity(emoticon string) (int, error) {
-	if rating, ok := ratingTable[emoticon]; ok {
+	if rating, ok := normalizedRatingTable[NormalizeEmoji(emoticon)]; ok {
 		return rating, nil
 	}
 
@@ -118,7 +152,9 @@ var GOOD_WORDS = []string{
 	"секс",
 	"нифега",
 	"ржу",
+	"ахах",
 	"ахаха",
+	"ахахах",
 	"лмао",
 	"хаха",
 	"ого",
@@ -157,10 +193,15 @@ var GOOD_WORDS = []string{
 	"фантастика",
 	"гуд",
 	"кекусик",
+	"ор",
+	"ору",
+	"орр",
+	"недооц",
+	"инсейн",
+	"уфф",
 }
 
 var GOOD_PARTS = []string{
-	"ор",
 	"хах",
 	"апх",
 	"🥰",
@@ -170,9 +211,18 @@ var GOOD_PARTS = []string{
 	"база",
 }
 
-// matchMultiple function allows to match multiple letters/words in string
-// using regexp (without iteration over string)
-func matchMultiple(s string, items []string, words bool) (bool, error) {
+var (
+	goodParts = compileReplyPatterns(GOOD_PARTS, false)
+	goodWords = compileReplyPatterns(GOOD_WORDS, true)
+)
+
+type replyPatterns struct{ include, exclude *regexp.Regexp }
+
+func (p replyPatterns) matches(body string) bool {
+	return p.include.MatchString(body) && !p.exclude.MatchString(body)
+}
+
+func compileReplyPatterns(items []string, words bool) replyPatterns {
 	var pattern strings.Builder
 	var excludePattern strings.Builder
 	pattern.WriteString(`(?i)(`)
@@ -180,11 +230,11 @@ func matchMultiple(s string, items []string, words bool) (bool, error) {
 
 	for i, word := range items {
 		if words {
-			fmt.Fprintf(&pattern, `((^|\W)%s($|\W))`, word)
-			fmt.Fprintf(&excludePattern, `((^|\W)(not\s|not|no\s|no|не\s|не)%s($|\W))`, word)
+			fmt.Fprintf(&pattern, `((^|[^\p{L}\p{N}_])%s($|[^\p{L}\p{N}_]))`, word)
+			fmt.Fprintf(&excludePattern, `((^|[^\p{L}\p{N}_])(not\s|not|no\s|no|не\s|не)%s($|[^\p{L}\p{N}_]))`, word)
 		} else {
 			fmt.Fprintf(&pattern, `(%s)`, word)
-			fmt.Fprintf(&excludePattern, `((not\s|not|no\s|no|не\s|не)\w+%s)`, word)
+			fmt.Fprintf(&excludePattern, `((not\s|not|no\s|no|не\s|не)[\p{L}\p{N}_]+%s)`, word)
 		}
 
 		if i+1 != len(items) {
@@ -196,55 +246,47 @@ func matchMultiple(s string, items []string, words bool) (bool, error) {
 		}
 	}
 
-	result := false
-	if res, err := regexp.MatchString(pattern.String(), s); res {
-		result = true
-	} else if err != nil {
-		return false, errors.Wrap(err, "matching body")
-	}
-	if res, err := regexp.MatchString(excludePattern.String(), s); res {
-		result = false
-	} else if err != nil {
-		return false, errors.Wrap(err, "matching body")
-	}
-
-	return result, nil
+	return replyPatterns{regexp.MustCompile(pattern.String()), regexp.MustCompile(excludePattern.String())}
 }
 
-func PositiveReplies(messages []db.Message) (map[int64]string, error) {
-	replies := make(map[int64]string)
-	for _, reply := range messages {
-		body := strings.TrimSpace(reply.Body)
-		positive := false
-
-		if len(body) < 10 {
-			if match, err := matchMultiple(body, GOOD_PARTS, false); match {
-				positive = true
-			} else if err != nil {
-				return nil, errors.Wrap(err, "matching good parts")
-			}
-		}
-		if len(body) < 20 {
-			if match, err := matchMultiple(body, GOOD_WORDS, true); match {
-				positive = true
-			} else if err != nil {
-				return nil, errors.Wrap(err, "matching good words")
-			}
-		}
-
-		for _, p := range positiveReplyPatterns {
-			if p.MatchString(body) {
-				positive = true
-				break
-			}
-		}
-
-		if positive {
-			replies[reply.UserID] = body
+func IsPositiveReply(body string) bool {
+	body = strings.TrimSpace(body)
+	if body == "" || strings.HasPrefix(body, "/") {
+		return false
+	}
+	runes := len([]rune(body))
+	if runes < 12 && goodParts.matches(body) || runes < 22 && goodWords.matches(body) {
+		return true
+	}
+	for _, p := range positiveReplyPatterns {
+		if p.MatchString(body) {
+			return true
 		}
 	}
+	return false
+}
 
-	return replies, nil
+// NormalizeShortPhrase canonicalizes short replies for fallback aggregation:
+// lowercased, punctuation removed (keeping '+' and word chars), repeated
+// characters collapsed to at most two, whitespace collapsed.
+// Returns "" if the input is empty or longer than 20 runes.
+func NormalizeShortPhrase(body string) string {
+	body = strings.TrimSpace(body)
+	if strings.HasPrefix(body, "/") || utf8.RuneCountInString(body) > 20 {
+		return ""
+	}
+	var out []rune
+	for _, r := range strings.ToLower(body) {
+		if r != '+' && !unicode.In(r, unicode.Letter, unicode.Digit) && !unicode.IsSpace(r) {
+			continue
+		}
+		n := len(out)
+		if n >= 2 && out[n-1] == r && out[n-2] == r {
+			continue
+		}
+		out = append(out, r)
+	}
+	return strings.Join(strings.Fields(string(out)), " ")
 }
 
 func AsReactions(tgReactions []tg.MessagePeerReaction, customEmoji map[int64]string, chatID int64, messageID int) ([]db.Reaction, error) {
@@ -253,13 +295,17 @@ func AsReactions(tgReactions []tg.MessagePeerReaction, customEmoji map[int64]str
 		sentDate := time.Unix(int64(tgReaction.Date), 0)
 		userID, err := db.SignedPeerID(tgReaction.PeerID)
 		if err != nil {
-			return nil, errors.Wrap(err, "identifying reacting peer")
+			return nil, errors.Errorf("identifying reacting peer: %w", err)
 		}
 
 		var emoticon string
 		var documentId int64
+		var paidStars int
 
 		switch r := tgReaction.Reaction.(type) {
+		case *tg.ReactionPaid:
+			emoticon = PaidReactionEmoticon
+			paidStars = 1
 		case *tg.ReactionEmoji:
 			emoticon = r.GetEmoticon()
 		case *tg.ReactionCustomEmoji:
@@ -275,6 +321,7 @@ func AsReactions(tgReactions []tg.MessagePeerReaction, customEmoji map[int64]str
 			UserID:     userID,
 			Emoticon:   emoticon,
 			DocumentID: documentId,
+			PaidStars:  paidStars,
 			SentDate:   sentDate,
 			Flags:      tgReaction.Flags,
 			Big:        tgReaction.Big,

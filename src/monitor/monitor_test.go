@@ -15,6 +15,37 @@ import (
 	"go.uber.org/zap"
 )
 
+func TestOpposingStrongestReplies(t *testing.T) {
+	replies := []db.Message{
+		{ID: 1, UserID: 10, Body: "good"}, {ID: 2, UserID: 11, Body: "bad"},
+		{ID: 3, UserID: 11, Body: "weaker"}, {ID: 4, UserID: 12, Body: "discussion"},
+	}
+	scores := scoreContext{replyScores: map[int]int{1: 8, 2: -8, 3: 5, 4: 0}}
+	got := rateMessageBreakdown(nil, replies, db.Message{}, time.Time{}, scores)
+	want := RatingBreakdown{PositiveReplies: 1, NegativeReplies: 1, RepliesPos: 8, RepliesNeg: -8}
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestReactionBreakdown(t *testing.T) {
+	reactions := []db.Reaction{
+		{UserID: 1, Emoticon: "🤡"}, {UserID: 2, Emoticon: "💩"}, {UserID: 3, Emoticon: "👎"},
+		{UserID: 4, Emoticon: "😢"}, {UserID: 5, Emoticon: "😭"}, {UserID: 6, Emoticon: "🤨"},
+		{UserID: 7, Emoticon: "👎"}, {UserID: 7, PaidStars: 4}, {UserID: 8, PaidStars: 1},
+	}
+	scores := scoreContext{contextScores: map[string]db.EmojiScoreEntry{"😭": {Score: -3}}}
+	got := rateMessageBreakdown(reactions, nil, db.Message{}, time.Time{}, scores)
+	want := RatingBreakdown{
+		ReactionsPos: 28, ReactionsNeg: -33,
+		CritiqueNeg: -24, SympathyNeg: -8,
+		PaidStars: 5, Score: -5,
+	}
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
 type historyClient struct {
 	telegramClient
 	page []tg.MessageClass
@@ -22,10 +53,10 @@ type historyClient struct {
 	fail int
 }
 
-func (c *historyClient) GetHistory(db.Chat, db.HistoryPage) ([]tg.MessageClass, error) {
+func (c *historyClient) GetHistory(context.Context, db.Chat, db.HistoryPage) ([]tg.MessageClass, error) {
 	return c.page, nil
 }
-func (c *historyClient) GetMessagesReactions(_ db.Chat, messages []db.Message) ([]*tg.UpdateMessageReactions, error) {
+func (c *historyClient) GetMessagesReactions(_ context.Context, _ db.Chat, messages []db.Message) ([]*tg.UpdateMessageReactions, error) {
 	var updates []*tg.UpdateMessageReactions
 	for _, msg := range messages {
 		updates = append(updates, &tg.UpdateMessageReactions{MsgID: msg.ID, Reactions: tg.MessageReactions{
@@ -34,8 +65,13 @@ func (c *historyClient) GetMessagesReactions(_ db.Chat, messages []db.Message) (
 	}
 	return updates, nil
 }
-func (c *historyClient) GetCustomEmoji([]int64) (map[int64]string, error) { return nil, nil }
-func (c *historyClient) GetMessageText(_ tg.InputChannel, id int) (string, error) {
+func (c *historyClient) GetCustomEmoji(context.Context, []int64) (map[int64]string, error) {
+	return nil, nil
+}
+func (*historyClient) GetCustomEmojiPreview(context.Context, int64) (string, []byte, string, error) {
+	return "", nil, "", nil
+}
+func (c *historyClient) GetMessageText(_ context.Context, _ tg.InputChannel, id int) (string, error) {
 	if id == c.fail {
 		return "", errors.New("temporary error")
 	}
@@ -44,9 +80,9 @@ func (c *historyClient) GetMessageText(_ tg.InputChannel, id int) (string, error
 	}
 	return "", nil
 }
-func (c *historyClient) ForwardMessages(_ db.Chat, _ tg.InputPeerClass, messages []db.Message, _ []int64, _ bool) error {
+func (c *historyClient) ForwardMessages(_ context.Context, _ db.Chat, _ tg.InputPeerClass, messages []db.Message, _ []int64, _ bool) ([]int, error) {
 	c.sent = append(c.sent, messages[0].ID)
-	return nil
+	return nil, nil
 }
 func testMessage(id int, age time.Duration) *tg.Message {
 	return &tg.Message{
@@ -71,6 +107,13 @@ func newWatcher(t *testing.T, client telegramClient) *Monitor {
 	return New(opts, database, client, zap.NewNop().Sugar())
 }
 
+func requireNoError(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTailAndBackfillResumeIndependently(t *testing.T) {
 	t.Chdir(t.TempDir())
 	chat := db.Chat{ID: 10}
@@ -79,37 +122,25 @@ func TestTailAndBackfillResumeIndependently(t *testing.T) {
 	if _, err := db.SaveMessage(testMessage(1, time.Hour), 10, m.db); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.InitHistory(m.db, 10, time.Now().Add(-72*time.Hour)); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.reconcile(chat, false); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.db.Close(); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.InitHistory(m.db, 10, time.Now().Add(-72*time.Hour)))
+	requireNoError(t, m.reconcile(t.Context(), chat, false))
+	requireNoError(t, m.db.Close())
 
 	m = newWatcher(t, client)
 	client.page = []tg.MessageClass{testMessage(10001, time.Second)}
-	if err := m.reconcile(chat, false); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, m.reconcile(t.Context(), chat, false))
 	p, err := db.NextPage(m.db, 10, true)
 	if err != nil || p.Before != 9999 {
 		t.Fatalf("lost older page: %+v %v", p, err)
 	}
 	client.page = []tg.MessageClass{testMessage(9999, time.Hour)}
-	if err := m.reconcile(chat, true); err == nil {
+	if err := m.reconcile(t.Context(), chat, true); err == nil {
 		t.Fatal("accepted non-advancing page")
 	}
 	client.page = []tg.MessageClass{&tg.MessageService{ID: 9998}, &tg.MessageEmpty{ID: 9997}, testMessage(9996, time.Hour)}
-	if err := m.reconcile(chat, true); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, m.reconcile(t.Context(), chat, true))
 	client.page = nil
-	if err := m.reconcile(chat, true); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, m.reconcile(t.Context(), chat, true))
 	if _, err := db.NextPage(m.db, 10, true); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("expected completed historical scan")
 	}
@@ -134,12 +165,8 @@ func TestRatingFailureAndEditDoNotSkipRestOfBatch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := db.InitHistory(m.db, 10, time.Now().Add(-m.options.WideRange)); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.UpdateForwarded(m.db, 10, 5); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.InitHistory(m.db, 10, time.Now().Add(-m.options.WideRange)))
+	requireNoError(t, db.UpdateForwarded(m.db, 10, 5))
 	if _, err := m.db.Exec(`UPDATE rating_queue SET due=0`); err != nil {
 		t.Fatal(err)
 	}
@@ -149,18 +176,12 @@ func TestRatingFailureAndEditDoNotSkipRestOfBatch(t *testing.T) {
 	if !slices.Equal(client.sent, []int{2}) {
 		t.Fatalf("sent %v", client.sent)
 	}
-	if err := m.db.Close(); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, m.db.Close())
 
 	client.fail = 0
 	m = newWatcher(t, client)
-	if err := m.rateDue(t.Context(), chat, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.rateDue(t.Context(), chat, false); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, m.rateDue(t.Context(), chat, true))
+	requireNoError(t, m.rateDue(t.Context(), chat, false))
 	if !slices.Equal(client.sent, []int{2, 4}) {
 		t.Fatalf("sent %v", client.sent)
 	}
@@ -175,12 +196,12 @@ type limitedClient struct {
 	ratings, pages int
 }
 
-func (c *limitedClient) GetMessagesReactions(db.Chat, []db.Message) ([]*tg.UpdateMessageReactions, error) {
+func (c *limitedClient) GetMessagesReactions(context.Context, db.Chat, []db.Message) ([]*tg.UpdateMessageReactions, error) {
 	c.ratings++
 	return nil, errDeferred
 }
 
-func (c *limitedClient) GetHistory(db.Chat, db.HistoryPage) ([]tg.MessageClass, error) {
+func (c *limitedClient) GetHistory(context.Context, db.Chat, db.HistoryPage) ([]tg.MessageClass, error) {
 	c.pages++
 	return nil, nil
 }
@@ -201,7 +222,6 @@ func queueLiveAndHistoricalWork(t *testing.T, m *Monitor) {
 	if _, err := m.db.Exec("UPDATE rating_queue SET due=unixepoch()-1"); err != nil {
 		t.Fatal(err)
 	}
-
 }
 
 func TestLiveCooldownPausesBackfillNotHeadPolls(t *testing.T) {
@@ -214,12 +234,13 @@ func TestLiveCooldownPausesBackfillNotHeadPolls(t *testing.T) {
 	chats := []db.Chat{{ID: 10}}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	err := m.ratingLoop(ctx, chats, func(_ int64, stats db.WorkStats, throttled bool) {
+	checkDeferred := func(_ int64, stats db.WorkStats, throttled bool) {
 		if !throttled || stats.LiveDue == 0 {
 			t.Error("missing deferred live rating")
 		}
 		cancel()
-	}, &limited)
+	}
+	err := m.ratingLoop(ctx, chats, checkDeferred, &limited)
 	if !errors.Is(err, context.Canceled) || client.ratings != 1 {
 		t.Fatalf("ratings=%d err=%v", client.ratings, err)
 	}
@@ -253,7 +274,7 @@ func TestPersistentFailureEscalatesPerChat(t *testing.T) {
 type canceledRecoveryRPC struct{ started chan struct{} }
 
 func (rpc canceledRecoveryRPC) Invoke(ctx context.Context, _ bin.Encoder, _ bin.Decoder) error {
-	close(rpc.started)
+	rpc.started <- struct{}{}
 	<-ctx.Done()
 	return ctx.Err()
 }
@@ -262,7 +283,7 @@ func TestRecoveryCancelsInFlightTelegramCall(t *testing.T) {
 	t.Chdir(t.TempDir())
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	rpc := canceledRecoveryRPC{started: make(chan struct{})}
+	rpc := canceledRecoveryRPC{started: make(chan struct{}, 2)}
 	client := tg.NewClient(rpc)
 	m := newWatcher(t, nil)
 	finished := make(chan error, 1)

@@ -112,7 +112,7 @@ func authViaQR(
 		defer cancel()
 	}
 	logger.Info("Signing in with QR code")
-	_, err = client.QR().Auth(ctx, loggedIn, func(ctx context.Context, token qrlogin.Token) error {
+	showQR := func(_ context.Context, token qrlogin.Token) error {
 		fmt.Print("\033[H\033[2J")
 		fmt.Println("Scan the QR code in Telegram: Settings -> Devices -> Link Desktop Device")
 		fmt.Println("Waiting for scan...")
@@ -126,25 +126,23 @@ func authViaQR(
 			"expires_in", max(time.Until(token.Expires()).Round(time.Second), 0),
 		)
 		return nil
-	})
-	if err != nil {
-		if tgerr.Is(err, "SESSION_PASSWORD_NEEDED") {
-			password, promptErr := twoFactorPassword(twoFactorPasswordConfig)
-			if promptErr != nil {
-				return fmt.Errorf("read 2FA password: %w", promptErr)
-			}
-
-			if _, passwordErr := client.Auth().Password(ctx, password); passwordErr != nil {
-				return fmt.Errorf("sign in with 2FA password: %w", passwordErr)
-			}
-
-			logger.Info("Signed in with QR code and 2FA")
-			return nil
-		}
-
+	}
+	_, err = client.QR().Auth(ctx, loggedIn, showQR)
+	if err == nil {
+		logger.Info("Signed in with QR code")
+		return nil
+	}
+	if !tgerr.Is(err, "SESSION_PASSWORD_NEEDED") {
 		return fmt.Errorf("sign in with QR code: %w", err)
 	}
 
-	logger.Info("Signed in with QR code")
+	password, err := twoFactorPassword(twoFactorPasswordConfig)
+	if err != nil {
+		return fmt.Errorf("read 2FA password: %w", err)
+	}
+	if _, err := client.Auth().Password(ctx, password); err != nil {
+		return fmt.Errorf("sign in with 2FA password: %w", err)
+	}
+	logger.Info("Signed in with QR code and 2FA")
 	return nil
 }

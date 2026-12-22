@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"sync/atomic"
@@ -13,7 +14,7 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// Both workers share SQLite, but a slow history request never blocks live
+// Workers share SQLite, but a slow history request never blocks live
 // rating or delivery. Only the ratings worker sends posts.
 func (m Monitor) Run(ctx context.Context, api *tg.Client, gaps <-chan struct{}, progress Progress) error {
 	chats, err := db.GetOnlySavedChats(m.options.Chats.Sources, m.db)
@@ -23,25 +24,53 @@ func (m Monitor) Run(ctx context.Context, api *tg.Client, gaps <-chan struct{}, 
 	if len(chats) != len(m.options.Chats.Sources) {
 		return errors.New("not all monitored chats were resolved")
 	}
+	if err := m.initHistory(chats); err != nil {
+		return err
+	}
+	if m.classifier != nil {
+		m.classifierLiveSince, err = db.EnsureClassifierLiveSince(m.db, time.Now())
+		if err != nil {
+			return err
+		}
+	}
+	if err := m.backfillLocal(ctx, time.Now()); err != nil {
+		return errors.Errorf("backfilling local stats: %w", err)
+	}
+
+	workers, ctx := errgroup.WithContext(ctx)
+	shared := tg.NewClient(newMonitorRPC(api.Invoker()))
+	m.bot = bot.New(shared)
+	var liveLimited atomic.Bool
+	if m.options.Recover {
+		workers.Go(func() error { return m.historyLoop(ctx, chats, gaps, progress.History, &liveLimited) })
+	}
+	workers.Go(func() error { return m.ratingLoop(ctx, chats, progress.Rating, &liveLimited) })
+	workers.Go(func() error { return m.channelLoop(ctx, shared, &liveLimited) })
+	if m.classifier != nil && m.options.ClassifierBackfill {
+		ids := backfillChatIDs(chats)
+		workers.Go(func() error { return m.classifyBackfillLoop(ctx, ids, &liveLimited, progress.Backfill) })
+	}
+	return workers.Wait()
+}
+
+func (m Monitor) initHistory(chats []db.Chat) error {
 	for _, chat := range chats {
 		if err := db.InitHistory(m.db, chat.ID, time.Now().Add(-m.options.WideRange)); err != nil {
 			return err
 		}
 	}
 
-	workers, ctx := errgroup.WithContext(ctx)
-	m.bot = bot.New(ctx, tg.NewClient(newMonitorRPC(api.Invoker())))
-	var liveLimited atomic.Bool
-	if m.options.Recover {
-		workers.Go(func() error { return m.historyLoop(ctx, chats, gaps, progress.History, &liveLimited) })
-	}
-	workers.Go(func() error { return m.ratingLoop(ctx, chats, progress.Rating, &liveLimited) })
-	return workers.Wait()
+	return nil
+}
+
+func (m Monitor) predatesClassifier(msg db.Message) bool {
+	return m.classifier != nil && m.classifierLiveSince > 0 && msg.SentDate.Unix() < m.classifierLiveSince
 }
 
 type Progress struct {
-	History func(chat int64, limited bool)
-	Rating  func(chat int64, stats db.WorkStats, limited bool)
+	Backfill func(BackfillProgress)
+	History  func(chat int64, limited bool)
+	Rating   func(chat int64, stats db.WorkStats, limited bool)
 }
 
 const passDelay = 15 * time.Second
@@ -59,19 +88,8 @@ func (m Monitor) historyLoop(ctx context.Context, chats []db.Chat, gaps <-chan s
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			var err error
-			if head || retryHead[chat.ID] {
-				err = m.reconcile(chat, false)
-				retryHead[chat.ID] = err != nil
-			}
-			if err == nil && !liveLimited.Load() {
-				err = m.reconcile(chat, true)
-			}
-			if fatal := m.checkFailure(chat.ID, "history", failures, err); fatal != nil {
-				return fatal
-			}
-			if err == nil || onlyDeferred(err) {
-				progress(chat.ID, err != nil)
+			if err := m.historyPass(ctx, chat, head, retryHead, failures, progress, liveLimited); err != nil {
+				return err
 			}
 		}
 		select {
@@ -84,18 +102,31 @@ func (m Monitor) historyLoop(ctx context.Context, chats []db.Chat, gaps <-chan s
 	}
 }
 
+func (m Monitor) historyPass(ctx context.Context, chat db.Chat, head bool, retryHead map[int64]bool, failures map[int64]int, progress func(int64, bool), liveLimited *atomic.Bool) error {
+	var err error
+	if head || retryHead[chat.ID] {
+		err = m.reconcile(ctx, chat, false)
+		retryHead[chat.ID] = err != nil
+	}
+	if err == nil && !liveLimited.Load() {
+		err = m.reconcile(ctx, chat, true)
+	}
+	if fatal := m.checkFailure(chat.ID, "history", failures, err); fatal != nil {
+		return fatal
+	}
+	if canReportProgress(err) {
+		progress(chat.ID, err != nil)
+	}
+	return nil
+}
+
 func (m Monitor) ratingLoop(ctx context.Context, chats []db.Chat, progress func(int64, db.WorkStats, bool), liveLimited *atomic.Bool) error {
 	failures := make(map[int64]int)
 	for {
 		// Visit every source's recent queue before spending time on older work.
-		recent := make(map[int64]error)
-		limited := false
-		for _, chat := range chats {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			recent[chat.ID] = errors.Join(m.resumeDeliveries(chat), m.rateDue(ctx, chat, true))
-			limited = limited || errors.Is(recent[chat.ID], errDeferred)
+		recent, limited, err := m.rateRecent(ctx, chats)
+		if err != nil {
+			return err
 		}
 		liveLimited.Store(limited)
 		for _, chat := range chats {
@@ -111,7 +142,7 @@ func (m Monitor) ratingLoop(ctx context.Context, chats []db.Chat, progress func(
 			if fatal := m.checkFailure(chat.ID, "rating", failures, err); fatal != nil {
 				return fatal
 			}
-			if err == nil || onlyDeferred(err) {
+			if canReportProgress(err) {
 				progress(chat.ID, stats, err != nil)
 			}
 		}
@@ -123,6 +154,21 @@ func (m Monitor) ratingLoop(ctx context.Context, chats []db.Chat, progress func(
 	}
 }
 
+func (m Monitor) rateRecent(ctx context.Context, chats []db.Chat) (map[int64]error, bool, error) {
+	recent := make(map[int64]error)
+	limited := false
+	for _, chat := range chats {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		recent[chat.ID] = errors.Join(m.resumeDeliveries(ctx, chat), m.rateDue(ctx, chat, true))
+		limited = limited || errors.Is(recent[chat.ID], errDeferred)
+	}
+	return recent, limited, nil
+}
+
+func canReportProgress(err error) bool { return err == nil || onlyDeferred(err) }
+
 func (m Monitor) checkFailure(chat int64, worker string, failures map[int64]int, err error) error {
 	if err == nil {
 		failures[chat] = 0
@@ -133,13 +179,13 @@ func (m Monitor) checkFailure(chat int64, worker string, failures map[int64]int,
 	}
 	failures[chat]++
 	if failures[chat] >= 4 {
-		return errors.Wrapf(err, "%s failed for chat %d", worker, chat)
+		return errors.Errorf("%s failed for chat %d: %w", worker, chat, err)
 	}
 	m.logger.Warnw("retrying monitor pass", "worker", worker, "chat", chat, "attempt", failures[chat], "error", err)
 	return nil
 }
 
-func (m Monitor) reconcile(chat db.Chat, backfill bool) error {
+func (m Monitor) reconcile(ctx context.Context, chat db.Chat, backfill bool) error {
 	p, err := db.NextPage(m.db, chat.ID, backfill)
 	if backfill && errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -147,45 +193,60 @@ func (m Monitor) reconcile(chat db.Chat, backfill bool) error {
 	if err != nil {
 		return err
 	}
-	history, err := m.bot.GetHistory(chat, p)
+	history, err := m.bot.GetHistory(ctx, chat, p)
 	if err != nil {
 		return err
 	}
+
 	// Telegram returns accessible history newest first. Even a short page can
 	// have a continuation; only an empty page or reaching the boundary ends it.
 	var newest, oldest int
 	for _, entry := range history {
 		id := entry.GetID()
-		if id <= p.After || (p.Before > 0 && id >= p.Before) || (oldest > 0 && id >= oldest) {
+		if !historyIDInRange(id, p.After, cmp.Or(oldest, p.Before)) {
 			return errors.Errorf("out of order history id %d in %+v", id, p)
 		}
 		if newest == 0 {
 			newest = id
 		}
 		oldest = id
-		switch msg := entry.(type) {
-		case *tg.Message:
-			peer, ok := msg.PeerID.(*tg.PeerChannel)
-			if !ok || peer.ChannelID != chat.ID {
-				return errors.Errorf("unexpected peer for history message %d", id)
-			}
-			if p.After == 0 && int64(msg.Date) < p.Since {
-				oldest = 0
-				return db.AdvancePage(m.db, chat.ID, p, newest, oldest)
-			}
-			if _, err := db.SaveMessage(msg, chat.ID, m.db); err != nil {
-				return err
-			}
-		case *tg.MessageEmpty, *tg.MessageService:
-		default:
-			return errors.Errorf("unexpected history message %T", entry)
+		done, err := m.saveHistoryEntry(chat.ID, p, entry)
+		if err != nil {
+			return err
+		}
+		if done {
+			oldest = 0
+			break
 		}
 	}
 	return db.AdvancePage(m.db, chat.ID, p, newest, oldest)
 }
 
-func (m Monitor) reactionBatch(chat db.Chat, messages []db.Message) (map[int]tg.MessageReactions, map[int]bool, error) {
-	updates, err := m.bot.GetMessagesReactions(chat, messages)
+func historyIDInRange(id, after, before int) bool {
+	return id > after && (before == 0 || id < before)
+}
+
+func (m Monitor) saveHistoryEntry(chatID int64, p db.HistoryPage, entry tg.MessageClass) (done bool, err error) {
+	switch msg := entry.(type) {
+	case *tg.Message:
+		peer, ok := msg.PeerID.(*tg.PeerChannel)
+		if !ok || peer.ChannelID != chatID {
+			return false, errors.Errorf("unexpected peer for history message %d", msg.ID)
+		}
+		if p.After == 0 && int64(msg.Date) < p.Since {
+			return true, nil
+		}
+		_, err = db.SaveMessage(msg, chatID, m.db)
+		return false, err
+	case *tg.MessageEmpty, *tg.MessageService:
+		return false, nil
+	default:
+		return false, errors.Errorf("unexpected history message %T", entry)
+	}
+}
+
+func (m Monitor) reactionBatch(ctx context.Context, chat db.Chat, messages []db.Message) (map[int]tg.MessageReactions, map[int]bool, error) {
+	updates, err := m.bot.GetMessagesReactions(ctx, chat, messages)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -203,7 +264,7 @@ func (m Monitor) reactionBatch(chat db.Chat, messages []db.Message) (map[int]tg.
 	}
 	gone := make(map[int]bool)
 	if len(missing) > 0 {
-		part, getErr := m.bot.GetMessages(chat.ID, chat.AccessHash, missing)
+		part, getErr := m.bot.GetMessages(ctx, chat.ID, chat.AccessHash, missing)
 		if getErr != nil {
 			err = getErr
 		}
@@ -226,11 +287,15 @@ func (m Monitor) rateDue(ctx context.Context, chat db.Chat, recent bool) error {
 	if err != nil || len(messages) == 0 {
 		return err
 	}
-	reactions, gone, batchErr := m.reactionBatch(chat, messages)
+	return m.rateBatch(ctx, chat, messages, now, recent)
+}
+
+func (m Monitor) rateBatch(ctx context.Context, chat db.Chat, messages []db.Message, now time.Time, recent bool) error {
+	reactions, gone, batchErr := m.reactionBatch(ctx, chat, messages)
 	if reactions == nil {
 		return batchErr
 	}
-	err = batchErr
+	err := batchErr
 
 	for _, msg := range messages {
 		if ctx.Err() != nil {
@@ -239,11 +304,11 @@ func (m Monitor) rateDue(ctx context.Context, chat db.Chat, recent bool) error {
 		var next time.Time
 		reaction, ok := reactions[msg.ID]
 		if ok {
-			checkErr := m.evaluate(chat, msg, reaction)
+			checkErr := m.evaluate(ctx, chat, msg, reaction)
 			if checkErr == nil {
 				next = m.nextRating(msg, now, recent)
 			} else if !errors.Is(checkErr, db.ErrMessageGone) {
-				err = errors.Join(err, errors.Wrapf(checkErr, "evaluate %d", msg.ID))
+				err = errors.Join(err, errors.Errorf("evaluate %d: %w", msg.ID, checkErr))
 				continue
 			}
 		} else if !gone[msg.ID] {
@@ -276,34 +341,60 @@ func (m Monitor) nextRating(msg db.Message, now time.Time, recent bool) time.Tim
 	return now.Add(delay)
 }
 
-func (m Monitor) evaluate(chat db.Chat, msg db.Message, update tg.MessageReactions) error {
-	reactions, err := m.syncReactions(update, msg, chat.AccessHash)
-	if err != nil || msg.Forwarded {
-		return err
-	}
-	score, err := m.rateMessage(reactions, msg)
+func (m Monitor) evaluate(ctx context.Context, chat db.Chat, msg db.Message, update tg.MessageReactions) error {
+	reactions, err := m.syncReactions(ctx, update, msg, chat.AccessHash)
 	if err != nil {
 		return err
 	}
-	thresholds, err := m.dynamicThresholds(chat.ID, time.Now())
+	rating, err := m.rateMessage(ctx, reactions, msg)
 	if err != nil {
 		return err
 	}
-	threshold := thresholds[categoryOf(msg)]
-	if score <= threshold {
+	now := time.Now()
+	thresholds, err := m.dynamicThresholds(chat.ID, now)
+	if err != nil {
+		return err
+	}
+
+	category := categoryOf(msg)
+	threshold := thresholds[category]
+	if !msg.Forwarded && rating.Score > threshold {
+		msg, err = m.UpdateMessage(ctx, tg.InputChannel{ChannelID: chat.ID, AccessHash: chat.AccessHash}, msg)
+		if err != nil {
+			return err
+		}
+		rating, err = m.rateMessage(ctx, reactions, msg)
+		if err != nil {
+			return err
+		}
+	}
+
+	row := db.Rating{
+		RatingBreakdown: rating,
+		ChatID:          chat.ID,
+		MessageID:       msg.ID,
+		GroupedID:       msg.GroupedID,
+		Category:        category.String(),
+		Threshold:       &threshold,
+		EvaluatedAt:     now.Unix(),
+	}
+	return m.applyRating(ctx, chat, msg, row)
+}
+
+func (m Monitor) applyRating(ctx context.Context, chat db.Chat, msg db.Message, rating db.Rating) error {
+	if msg.Forwarded || rating.RatingBreakdown != (RatingBreakdown{}) {
+		if err := db.SaveRating(m.db, rating); err != nil {
+			return errors.Errorf("saving rating: %w", err)
+		}
+	}
+	threshold := *rating.Threshold
+	if msg.Forwarded || rating.Score <= threshold {
 		return nil
 	}
-	msg, err = m.UpdateMessage(tg.InputChannel{ChannelID: chat.ID, AccessHash: chat.AccessHash}, msg)
-	if err != nil {
-		return err
-	}
-	score, err = m.rateMessage(reactions, msg)
-	if err != nil || score <= threshold {
-		return err
-	}
+
 	// An unrestricted historical replay can flood the destination with years
 	// of old posts. Keep eligible late discoveries for review instead.
-	held, err := db.HoldHistorical(m.db, msg, score)
+	held, err := db.HoldHistorical(m.db, msg, rating.Score)
 	if err != nil {
 		return err
 	}
@@ -311,5 +402,10 @@ func (m Monitor) evaluate(chat db.Chat, msg db.Message, update tg.MessageReactio
 		m.logger.Infow("historical post held for review", "chat", chat.ID, "message", msg.ID)
 		return nil
 	}
-	return m.forward(chat, msg)
+	if m.predatesClassifier(msg) {
+		m.logger.Infow("skipping forward for pre-classifier message",
+			"chat", chat.ID, "message", msg.ID, "score", rating.Score, "threshold", threshold)
+		return nil
+	}
+	return m.forward(ctx, chat, msg, rating.Score, threshold)
 }

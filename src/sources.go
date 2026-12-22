@@ -24,28 +24,33 @@ func prepareSources(ctx context.Context, runtime *TelegramRuntime, database *sql
 		iter := dialogs.NewQueryBuilder(runtime.api).GetDialogs().FolderID(folder).Iter()
 		for len(pending) > 0 && iter.Next(ctx) {
 			elem := iter.Value()
-			dialog, ok := elem.Dialog.(*tg.Dialog)
-			if !ok {
-				continue
-			}
-			peer, ok := dialog.Peer.(*tg.PeerChannel)
-			if !ok || !pending[peer.ChannelID] {
+			dialog, peer := sourceChannel(elem.Dialog)
+			if peer == nil || !pending[peer.ChannelID] {
 				continue
 			}
 			channel, _ := elem.Entities.Channel(peer.ChannelID)
 			if err := prepareSource(ctx, runtime, database, channel, dialog.Pts, selfID); err != nil {
-				return errors.Wrapf(err, "preparing source channel %d", peer.ChannelID)
+				return errors.Errorf("preparing source channel %d: %w", peer.ChannelID, err)
 			}
 			delete(pending, peer.ChannelID)
 		}
 		if err := iter.Err(); err != nil {
-			return errors.Wrapf(err, "listing dialogs in folder %d", folder)
+			return errors.Errorf("listing dialogs in folder %d: %w", folder, err)
 		}
 		if len(pending) == 0 {
 			return nil
 		}
 	}
 	return errors.Errorf("source channels not found in dialogs: %v", slices.Sorted(maps.Keys(pending)))
+}
+
+func sourceChannel(d tg.DialogClass) (*tg.Dialog, *tg.PeerChannel) {
+	dialog, ok := d.(*tg.Dialog)
+	if !ok {
+		return nil, nil
+	}
+	peer, _ := dialog.Peer.(*tg.PeerChannel)
+	return dialog, peer
 }
 
 func prepareSource(ctx context.Context, runtime *TelegramRuntime, database *sql.DB, channel *tg.Channel, pts int, selfID int64) error {

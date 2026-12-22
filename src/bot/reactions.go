@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/go-faster/errors"
@@ -9,17 +10,17 @@ import (
 	"github.com/sleroq/reactor/src/db"
 )
 
-func (b *Bot) GetMessagesReactions(chat db.Chat, batch []db.Message) ([]*tg.UpdateMessageReactions, error) {
+func (b *Bot) GetMessagesReactions(ctx context.Context, chat db.Chat, batch []db.Message) ([]*tg.UpdateMessageReactions, error) {
 	messages := make([]int, 0, len(batch))
 	for _, msg := range batch {
 		messages = append(messages, msg.ID)
 	}
-	update, err := b.api.MessagesGetMessagesReactions(b.ctx, &tg.MessagesGetMessagesReactionsRequest{
+	update, err := b.api.MessagesGetMessagesReactions(ctx, &tg.MessagesGetMessagesReactionsRequest{
 		Peer: &tg.InputPeerChannel{ChannelID: chat.ID, AccessHash: chat.AccessHash},
 		ID:   messages,
 	})
 	if err != nil {
-		return nil, errors.Wrap(err, "getting reactions update for message")
+		return nil, errors.Errorf("getting reactions update for message: %w", err)
 	}
 
 	updates, ok := update.(*tg.Updates)
@@ -38,7 +39,7 @@ func (b *Bot) GetMessagesReactions(chat db.Chat, batch []db.Message) ([]*tg.Upda
 	return reactionUpdates, nil
 }
 
-func (b *Bot) GetReactionsList(msg db.Message, accessHash int64) (*tg.MessagesMessageReactionsList, error) {
+func (b *Bot) GetReactionsList(ctx context.Context, msg db.Message, accessHash int64) (*tg.MessagesMessageReactionsList, error) {
 	request := &tg.MessagesGetMessageReactionsListRequest{
 		Peer: &tg.InputPeerChannel{ChannelID: msg.ChatID, AccessHash: accessHash},
 		ID:   msg.ID, Limit: 100,
@@ -46,7 +47,7 @@ func (b *Bot) GetReactionsList(msg db.Message, accessHash int64) (*tg.MessagesMe
 	var result tg.MessagesMessageReactionsList
 	seen := make(map[string]bool)
 	for {
-		page, err := b.api.MessagesGetMessageReactionsList(b.ctx, request)
+		page, err := b.api.MessagesGetMessageReactionsList(ctx, request)
 		if err != nil {
 			return nil, singleMessageError(msg.ID, err)
 		}
@@ -77,5 +78,5 @@ func singleMessageError(id int, err error) error {
 	if tgerr.IsCode(err, 400) && (tg.IsMsgIDInvalid(err) || tg.IsMessageIDInvalid(err)) {
 		return fmt.Errorf("message %d: %w: %w", id, db.ErrMessageGone, err)
 	}
-	return errors.Wrapf(err, "fetching message %d", id)
+	return errors.Errorf("fetching message %d: %w", id, err)
 }

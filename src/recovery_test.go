@@ -10,7 +10,20 @@ import (
 
 	"github.com/go-faster/errors"
 	"github.com/sleroq/reactor/src/db"
+	"github.com/sleroq/reactor/src/monitor"
 )
+
+func TestBackfillMetrics(t *testing.T) {
+	h := newHealth(Options{})
+	h.backfill(monitor.BackfillProgress{Scored: 101, Remaining: 25, RatePerMin: 12.5, ETASeconds: 120})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	for _, want := range []string{"scored 101", "remaining 25", "rate_per_minute 12.5", "eta_seconds 120"} {
+		if !strings.Contains(w.Body.String(), "reactor_classifier_backfill_"+want+"\n") {
+			t.Fatalf("missing %q: %s", want, w.Body)
+		}
+	}
+}
 
 func TestLiveRecoveryStartsAfterInitializationAndJoins(t *testing.T) {
 	started := make(chan struct{})

@@ -53,7 +53,7 @@ func TestReactionPagination(t *testing.T) {
 	for _, scenario := range []string{"complete", "short", "cycle", "failure"} {
 		t.Run(scenario, func(t *testing.T) {
 			rpc := reactionPages(t, scenario)
-			list, err := New(t.Context(), tg.NewClient(rpc)).GetReactionsList(db.Message{ChatID: 1, ID: 2}, 3)
+			list, err := New(tg.NewClient(rpc)).GetReactionsList(t.Context(), db.Message{ChatID: 1, ID: 2}, 3)
 			if scenario == "complete" {
 				if err != nil || len(list.Reactions) != 2 || list.Reactions[1].Date != 2 || list.NextOffset != "" {
 					t.Fatalf("list: %+v, %v", list, err)
@@ -67,11 +67,11 @@ func TestReactionPagination(t *testing.T) {
 
 func TestSingleMessageGone(t *testing.T) {
 	rpc := messageRPC(func(bin.Encoder, bin.Decoder) error { return tgerr.New(400, "MSG_ID_INVALID") })
-	b := New(t.Context(), tg.NewClient(rpc))
-	if _, err := b.GetReactionsList(db.Message{ID: 1}, 2); !errors.Is(err, db.ErrMessageGone) {
+	b := New(tg.NewClient(rpc))
+	if _, err := b.GetReactionsList(t.Context(), db.Message{ID: 1}, 2); !errors.Is(err, db.ErrMessageGone) {
 		t.Fatalf("reactions: %v", err)
 	}
-	if _, err := b.GetMessageText(tg.InputChannel{}, 1); !errors.Is(err, db.ErrMessageGone) {
+	if _, err := b.GetMessageText(t.Context(), tg.InputChannel{}, 1); !errors.Is(err, db.ErrMessageGone) {
 		t.Fatalf("message: %v", err)
 	}
 	for _, tc := range []struct {
@@ -86,7 +86,7 @@ func TestSingleMessageGone(t *testing.T) {
 			out.(*tg.MessagesMessagesBox).Messages = &tg.MessagesChannelMessages{Messages: tc.items}
 			return nil
 		})
-		_, err := New(t.Context(), tg.NewClient(rpc)).GetMessageText(tg.InputChannel{}, 1)
+		_, err := New(tg.NewClient(rpc)).GetMessageText(t.Context(), tg.InputChannel{}, 1)
 		if tc.gone != errors.Is(err, db.ErrMessageGone) || !tc.gone && err != nil {
 			t.Fatalf("messages: %+v, %v", tc.items, err)
 		}

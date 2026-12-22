@@ -29,7 +29,34 @@ func TestPrepareSourcesRefreshesArchivedChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	api := sourceDialogs(func(req *tg.MessagesGetDialogsRequest) tg.MessagesDialogsClass {
+	api := archivedDialogs(t)
+	store, err := bbolt.Open("updates.db", 0600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	checkpoints := boltstor.NewStateStorage(store)
+	if err := checkpoints.SetChannelPts(t.Context(), 1, 42, 3); err != nil {
+		t.Fatal(err)
+	}
+	runtime := &TelegramRuntime{api: tg.NewClient(api), updatesDB: store}
+	sources := []tg.InputPeerChannel{{ChannelID: 42}}
+	if err := prepareSources(t.Context(), runtime, database, sources, 1); err != nil {
+		t.Fatal(err)
+	}
+	checkSourceState(t, store)
+	chats, err := db.GetOnlySavedChats(append(sources, tg.InputPeerChannel{ChannelID: 10}), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chats) != 1 || chats[0].ID != 42 || chats[0].AccessHash != 99 {
+		t.Fatalf("unexpected saved sources: %+v", chats)
+	}
+}
+
+func archivedDialogs(t *testing.T) sourceDialogs {
+	t.Helper()
+	return func(req *tg.MessagesGetDialogsRequest) tg.MessagesDialogsClass {
 		if req.FolderID == 0 {
 			return &tg.MessagesDialogs{}
 		}
@@ -52,33 +79,17 @@ func TestPrepareSourcesRefreshesArchivedChannel(t *testing.T) {
 			Dialogs: []tg.DialogClass{&tg.Dialog{Peer: &tg.PeerChannel{ChannelID: 42}, Pts: 9}},
 			Chats:   []tg.ChatClass{&tg.Channel{ID: 42, AccessHash: 99}},
 		}
-	})
-	store, err := bbolt.Open("updates.db", 0600, nil)
-	if err != nil {
-		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+}
+
+func checkSourceState(t *testing.T, store *bbolt.DB) {
+	t.Helper()
 	checkpoints := boltstor.NewStateStorage(store)
-	if err := checkpoints.SetChannelPts(t.Context(), 1, 42, 3); err != nil {
-		t.Fatal(err)
-	}
-	runtime := &TelegramRuntime{api: tg.NewClient(api), updatesDB: store}
-	sources := []tg.InputPeerChannel{{ChannelID: 42}}
-	if err := prepareSources(t.Context(), runtime, database, sources, 1); err != nil {
-		t.Fatal(err)
-	}
 	if pts, ok, err := checkpoints.GetChannelPts(t.Context(), 1, 42); err != nil || !ok || pts != 3 {
 		t.Fatalf("overwrote pts: %d %v", pts, err)
 	}
 	if hash, ok, err := boltstor.NewAccessHasher(store).GetChannelAccessHash(t.Context(), 1, 42); err != nil || !ok || hash != 99 {
 		t.Fatalf("hash: %d %v", hash, err)
-	}
-	chats, err := db.GetOnlySavedChats(append(sources, tg.InputPeerChannel{ChannelID: 10}), database)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(chats) != 1 || chats[0].ID != 42 || chats[0].AccessHash != 99 {
-		t.Fatalf("unexpected saved sources: %+v", chats)
 	}
 }
 

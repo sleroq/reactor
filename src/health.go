@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-faster/errors"
 	"github.com/sleroq/reactor/src/db"
+	"github.com/sleroq/reactor/src/monitor"
 )
 
 const progressTimeout = 5 * time.Minute
@@ -21,11 +22,20 @@ type chatProgress struct {
 }
 
 type health struct {
-	mu             sync.Mutex
-	started        time.Time
-	commandReady   bool
-	requireHistory bool
-	chats          map[int64]chatProgress
+	mu                 sync.Mutex
+	classifierBackfill monitor.BackfillProgress
+	started            time.Time
+	commandReady       bool
+	requireHistory     bool
+	chats              map[int64]chatProgress
+}
+
+func newHealth(options Options) *health {
+	state := &health{started: time.Now(), chats: make(map[int64]chatProgress), requireHistory: options.Env.Recover}
+	for _, source := range options.ChatsToMonitor {
+		state.chats[source.ChannelID] = chatProgress{}
+	}
+	return state
 }
 
 func (h *health) commandStarted() {
@@ -65,7 +75,14 @@ func (h *health) progress(chat int64, stats db.WorkStats, limited bool) {
 	h.chats[chat] = p
 }
 
+func (h *health) backfill(p monitor.BackfillProgress) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.classifierBackfill = p
+}
+
 type metrics struct {
+	backfill                                                     monitor.BackfillProgress
 	liveLag, historyAge, historyStalled, pendingIDs, rateLimited int64
 }
 
@@ -90,7 +107,7 @@ func (h *health) status(now time.Time) (bool, metrics, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	ready := h.commandReady
-	var stats metrics
+	stats := metrics{backfill: h.classifierBackfill}
 	for id, p := range h.chats {
 		stats.observe(now, p)
 		if h.requireHistory && p.history.Before(p.at) {
@@ -132,7 +149,12 @@ reactor_history_age_seconds %d
 reactor_history_stalled_seconds %d
 reactor_history_pending_ids %d
 reactor_rate_limited_seconds %d
-`, value, stats.liveLag, stats.liveLag, stats.historyAge, stats.historyStalled, stats.pendingIDs, stats.rateLimited)
+reactor_classifier_backfill_scored %d
+reactor_classifier_backfill_remaining %d
+reactor_classifier_backfill_rate_per_minute %g
+reactor_classifier_backfill_eta_seconds %d
+`, value, stats.liveLag, stats.liveLag, stats.historyAge, stats.historyStalled, stats.pendingIDs, stats.rateLimited,
+			stats.backfill.Scored, stats.backfill.Remaining, stats.backfill.RatePerMin, stats.backfill.ETASeconds)
 	default:
 		http.NotFound(w, r)
 	}

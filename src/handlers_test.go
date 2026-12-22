@@ -6,6 +6,11 @@ func TestCommandName(t *testing.T) {
 	tests := map[string]struct {
 		text, username, want string
 	}{
+		"short":              {text: "/e", want: "e"},
+		"short mention":      {text: "/E@Bot", username: "bot", want: "e"},
+		"explain":            {text: "/explain", want: "explain"},
+		"explain mention":    {text: "/explain@bot", username: "Bot", want: "explain"},
+		"wrong mention":      {text: "/e@other", username: "bot"},
 		"rating":             {text: "/r", want: "r"},
 		"rating bot mention": {text: "/r@ReactorBot", username: "reactorbot", want: "r"},
 		"help":               {text: "/help", want: "help"},
