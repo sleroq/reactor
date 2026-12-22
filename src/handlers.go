@@ -109,7 +109,7 @@ func (h commandHandler) ratingCmd(ctx context.Context, msg *tg.Message, channel 
 		var detail monitor.RatingExplanation
 		detail, err = h.watcher.ExplainMessageRating(ctx, channel.ID, reply.ReplyToMsgID)
 		if err == nil {
-			return h.bot.ReplyExplain(ctx, peer, msg.ID, formatExplanation(detail)...)
+			return h.bot.ReplyExplain(ctx, peer, msg.ID, formatExplanation(detail, channel.Username)...)
 		}
 	} else {
 		var rating, threshold int

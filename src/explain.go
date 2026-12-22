@@ -3,18 +3,19 @@ package main
 import (
 	"cmp"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/gotd/td/telegram/message/styling"
 	"github.com/sleroq/reactor/src/monitor"
 )
 
-func formatExplanation(x monitor.RatingExplanation) []styling.StyledTextOption {
+func formatExplanation(x monitor.RatingExplanation, username string) []styling.StyledTextOption {
 	text := []styling.StyledTextOption{
-		styling.Bold(fmt.Sprintf("%d / %d", x.Score, x.Threshold)), styling.Plain(" · " + x.Category),
+		styling.Bold(fmt.Sprintf("%d / %d", x.Score, x.Threshold)), styling.Plain(" - " + x.Category),
 	}
 	text = append(text, formatReactions(x.Reactions)...)
-	text = append(text, formatReplies(x)...)
+	text = append(text, formatReplies(x, username)...)
 	if x.StopWordPenalty != 0 {
 		text = append(text, section("Stop words", x.StopWordPenalty)...)
 		text = append(text, styling.Plain(" "), styling.Italic(fmt.Sprintf("(×%d)", x.StopWordCount)))
@@ -57,7 +58,7 @@ func formatReactions(groups []monitor.ReactionExplanation) []styling.StyledTextO
 		}
 	}
 	if len(groups) > limit {
-		text = append(text, styling.Plain("\n• "), styling.Italic(fmt.Sprintf("+%d more", len(groups)-limit)))
+		text = append(text, styling.Plain("\n- "), styling.Italic(fmt.Sprintf("+%d more", len(groups)-limit)))
 	}
 	return text
 }
@@ -68,7 +69,7 @@ func formatReaction(g monitor.ReactionExplanation) []styling.StyledTextOption {
 		count = g.PaidStars
 	}
 	text := []styling.StyledTextOption{
-		styling.Plain(fmt.Sprintf("\n• %s×%d ", cmp.Or(g.Emoji, "?"), count)), styling.Code(formatDelta(g.Total)),
+		styling.Plain(fmt.Sprintf("\n- %s×%d ", cmp.Or(g.Emoji, "?"), count)), styling.Code(formatDelta(g.Total)),
 	}
 	switch {
 	case g.PaidStars > 0:
@@ -92,10 +93,11 @@ func cleanReason(reason string) string {
 	for _, prefix := range []string{"context:", "custom model:"} {
 		reason = strings.TrimSpace(strings.TrimPrefix(reason, prefix))
 	}
-	return fmt.Sprintf("%.60s", reason)
+	runes := []rune(reason)
+	return string(runes[:min(len(runes), 60)])
 }
 
-func formatReplies(x monitor.RatingExplanation) []styling.StyledTextOption {
+func formatReplies(x monitor.RatingExplanation, username string) []styling.StyledTextOption {
 	total := 0
 	for _, r := range x.Replies {
 		total += r.Delta
@@ -118,18 +120,30 @@ func formatReplies(x monitor.RatingExplanation) []styling.StyledTextOption {
 	if len(notes) > 0 {
 		text = append(text, styling.Italic(" ("+strings.Join(notes, ", ")+")"))
 	}
+	chatPath := username
+	if chatPath == "" && x.ChatID > 0 {
+		chatPath = "c/" + strconv.FormatInt(x.ChatID, 10)
+	}
 	for _, r := range x.Replies[:min(len(x.Replies), limit)] {
-		text = append(text, formatReply(r)...)
+		text = append(text, formatReply(r, chatPath)...)
 	}
 	return text
 }
 
-func formatReply(r monitor.ReplyExplanation) []styling.StyledTextOption {
+func formatReply(r monitor.ReplyExplanation, chatPath string) []styling.StyledTextOption {
 	points := formatDelta(r.Points)
 	if r.Delta != r.Points || r.Cap != 0 {
 		points += " → " + formatDelta(r.Delta)
 	}
-	text := []styling.StyledTextOption{styling.Plain("\n• “" + r.Snippet + "” "), styling.Code(points)}
+	quote := "“" + r.Snippet + "”"
+	var text []styling.StyledTextOption
+	if chatPath != "" && r.MessageID > 0 {
+		url := "https://t.me/" + chatPath + "/" + strconv.Itoa(r.MessageID)
+		text = append(text, styling.Plain("\n- "), styling.TextURL(quote, url), styling.Plain(" "))
+	} else {
+		text = append(text, styling.Plain("\n- "+quote+" "))
+	}
+	text = append(text, styling.Code(points))
 	var notes []string
 	if r.Cap != 0 {
 		notes = append(notes, "cap "+formatDelta(r.Cap))

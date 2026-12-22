@@ -77,11 +77,33 @@ func seedExplanation(t *testing.T, m *Monitor) {
 	}
 }
 
+func TestReplySnippet(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{"  раз\nдва\tтри  ", "раз два три"},
+		{"раз два три четыре", "раз два три…"},
+		{strings.Repeat("я", 20), strings.Repeat("я", 20)},
+		{strings.Repeat("я", 21), strings.Repeat("я", 19) + "…"},
+		{strings.Repeat("я", 18) + " да", strings.Repeat("я", 18) + "…"},
+	} {
+		if got := replySnippet(tc.body); got != tc.want {
+			t.Errorf("replySnippet(%q) = %q, want %q", tc.body, got, tc.want)
+		}
+	}
+}
+
 func TestExplainMissingMessage(t *testing.T) {
 	t.Chdir(t.TempDir())
 	m := newWatcher(t, &explanationClient{})
 	if _, err := m.ExplainMessageRating(t.Context(), 10, 3); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("missing: %v", err)
+	}
+}
+
+func checkExplanationRating(t *testing.T, m *Monitor, got RatingExplanation) {
+	t.Helper()
+	score, threshold, err := m.MessageRating(t.Context(), 10, 3)
+	if err != nil || score != 8 || got.Score != score || got.Threshold != threshold || got.ChatID != 10 || got.Category != "text" {
+		t.Fatalf("explanation %+v vs %d/%d: %v", got, score, threshold, err)
 	}
 }
 
@@ -93,10 +115,7 @@ func TestExplainMessageRating(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	score, threshold, err := m.MessageRating(t.Context(), 10, 3)
-	if err != nil || score != 8 || got.Score != score || got.Threshold != threshold || got.Category != "text" {
-		t.Fatalf("explanation %+v vs %d/%d: %v", got, score, threshold, err)
-	}
+	checkExplanationRating(t, m, got)
 	counts := [4]int{got.StopWordCount, got.StopWordPenalty, got.NeutralReplies, got.SelfReplies}
 	if counts != [4]int{2, -20, 1, 1} {
 		t.Fatalf("counts: %+v", got)
@@ -111,7 +130,7 @@ func TestExplainMessageRating(t *testing.T) {
 		t.Fatalf("reactions: %+v", got.Reactions)
 	}
 	replies := []ReplyExplanation{
-		{2, 4, "очень " + strings.Repeat("я", 21) + "…", "model:alpha", 9, 2, 10},
+		{2, 4, "очень " + strings.Repeat("я", 13) + "…", "model:alpha", 9, 2, 10},
 		{3, 5, "кринж", "model:beta", -9, -3, -10},
 		{4, 6, "сияние", "phrase", 6, 6, 0},
 		{5, 7, "кек", "regex", 8, 8, 0},

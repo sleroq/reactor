@@ -13,15 +13,17 @@ import (
 func checkExplanation(t *testing.T, x monitor.RatingExplanation, want string) {
 	t.Helper()
 	var b entity.Builder
-	if err := styling.Perform(&b, formatExplanation(x)...); err != nil {
+	if err := styling.Perform(&b, formatExplanation(x, "")...); err != nil {
 		t.Fatal(err)
 	}
 	got, entities := b.Complete()
 	if got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
-	if strings.Contains(got, "model:") || strings.Contains(got, "hy4-flash") {
-		t.Errorf("model leaked into explanation: %s", got)
+	for _, unwanted := range []string{"•", "·", "model:", "hy4-flash", "https://t.me/"} {
+		if strings.Contains(got, unwanted) {
+			t.Errorf("unexpected %q in explanation: %s", unwanted, got)
+		}
 	}
 	checkStyles(t, entities)
 }
@@ -44,6 +46,49 @@ func checkStyles(t *testing.T, entities []tg.MessageEntityClass) {
 	}
 }
 
+func TestCleanReason(t *testing.T) {
+	want := strings.Repeat("я", 59) + "🙂"
+	if got := cleanReason("context: " + want + "!"); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestReplyLinks(t *testing.T) {
+	for _, tc := range []struct {
+		username string
+		chatID   int64
+		want     string
+	}{
+		{"", 123, "https://t.me/c/123/42"},
+		{"reactor", 123, "https://t.me/reactor/42"},
+		{"", 0, ""},
+	} {
+		x := monitor.RatingExplanation{ChatID: tc.chatID, Replies: []monitor.ReplyExplanation{
+			{MessageID: 42, Snippet: "привет"}, {Snippet: "без ссылки"},
+		}}
+		var b entity.Builder
+		if err := styling.Perform(&b, formatExplanation(x, tc.username)...); err != nil {
+			t.Fatal(err)
+		}
+		plain, entities := b.Complete()
+		if strings.Contains(plain, "https://t.me/") || !strings.HasSuffix(plain, "\n- “привет” 0\n- “без ссылки” 0") {
+			t.Errorf("unexpected text: %q", plain)
+		}
+		var urls []string
+		for _, e := range entities {
+			if link, ok := e.(*tg.MessageEntityTextURL); ok {
+				urls = append(urls, link.URL)
+				if got := string([]rune(plain)[link.Offset : link.Offset+link.Length]); got != "“привет”" {
+					t.Errorf("linked text: %q", got)
+				}
+			}
+		}
+		if strings.Join(urls, ",") != tc.want {
+			t.Errorf("got links %v, want %q", urls, tc.want)
+		}
+	}
+}
+
 func TestFormatExplanation(t *testing.T) {
 	x := monitor.RatingExplanation{Score: 18, Threshold: 20, Category: "photo",
 		Reactions: []monitor.ReactionExplanation{
@@ -60,20 +105,20 @@ func TestFormatExplanation(t *testing.T) {
 			{Snippet: "ok", Points: 1, Delta: 1},
 		},
 	}
-	checkExplanation(t, x, `18 / 20 · photo
+	checkExplanation(t, x, `18 / 20 - photo
 
 Reactions +21
-• ⭐×4 +16 — paid
-• 👤×1 -7 — mocking clown grin
-• 😭×2 +12 — laughing at absurd joke
-• 👍×1 +8
-• +1 more
+- ⭐×4 +16 — paid
+- 👤×1 -7 — mocking clown grin
+- 😭×2 +12 — laughing at absurd joke
+- 👍×1 +8
+- +1 more
 
 Replies -3
-• “инсейн” +9 → +2 (cap +10)
-• “кринж” -9
-• “nice” +3
-• “ok” +1`)
+- “инсейн” +9 → +2 (cap +10)
+- “кринж” -9
+- “nice” +3
+- “ok” +1`)
 }
 
 func TestFormatExplanationWithStopWords(t *testing.T) {
@@ -92,18 +137,18 @@ func TestFormatExplanationWithStopWords(t *testing.T) {
 			{Snippet: "hidden", Points: 1, Delta: 1},
 		},
 	}
-	checkExplanation(t, x, `1 / 15 · text
+	checkExplanation(t, x, `1 / 15 - text
 
 Reactions 0
-• ❌×1 -7 (custom)
-• ?×1 0 (custom fallback)
-• 👌×1 +5 (manual)
-• ✨×1 +2 (fallback)
+- ❌×1 -7 (custom)
+- ?×1 0 (custom fallback)
+- 👌×1 +5 (manual)
+- ✨×1 +2 (fallback)
 
 Replies +11 (2 neutral, 1 self, showing 3/4)
-• “кек” +8 → +2 (cap +10, regex)
-• “сияние” +6 (phrase)
-• “wow” +2 → +2 (cap +10)
+- “кек” +8 → +2 (cap +10, regex)
+- “сияние” +6 (phrase)
+- “wow” +2 → +2 (cap +10)
 
 Stop words -10 (×1)`)
 }

@@ -10,6 +10,7 @@ import (
 )
 
 type RatingExplanation struct {
+	ChatID                         int64
 	Score, Threshold               int
 	Category                       string
 	Reactions                      []ReactionExplanation
@@ -49,6 +50,7 @@ func (m Monitor) ExplainMessageRating(ctx context.Context, chatID int64, message
 	if err != nil {
 		return RatingExplanation{}, err
 	}
+	trace.ChatID = chatID
 	trace.Score, trace.Threshold = score, threshold
 	slices.SortFunc(trace.Replies, func(a, b ReplyExplanation) int { return cmp.Compare(a.MessageID, b.MessageID) })
 	return trace.RatingExplanation, nil
@@ -89,14 +91,20 @@ func (t *ratingTrace) selectReply(reply db.Message, points int, source string) {
 	if source == "model" {
 		source += ":" + t.models[reply.ID]
 	}
-	snippet := []rune(strings.Join(strings.Fields(reply.Body), " "))
-	if len(snippet) > 28 {
-		snippet = append(snippet[:27], '…')
-	}
 	t.selected[reply.UserID] = ReplyExplanation{
 		UserID: reply.UserID, MessageID: reply.ID,
-		Snippet: string(snippet), Source: source, Points: points,
+		Snippet: replySnippet(reply.Body), Source: source, Points: points,
 	}
+}
+
+func replySnippet(body string) string {
+	const maxWords, maxRunes = 3, 20
+	words := strings.Fields(body)
+	snippet := []rune(strings.Join(words[:min(len(words), maxWords)], " "))
+	if len(words) <= maxWords && len(snippet) <= maxRunes {
+		return string(snippet)
+	}
+	return strings.TrimSpace(string(snippet[:min(len(snippet), maxRunes-1)])) + "…"
 }
 
 func (t *ratingTrace) addReply(userID int64, delta, previous int, reacted bool) {
