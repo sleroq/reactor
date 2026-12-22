@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -55,6 +56,7 @@ type stubClassifier struct {
 	replyScores   map[string]int
 	emojiScores   map[string]int
 	fail          bool
+	refuseID      int
 	replyCalls    int
 	emojiCalls    int
 	customCalls   int
@@ -70,6 +72,9 @@ func (s *stubClassifier) ScoreReplies(_ context.Context, inputs []classifier.Rep
 	}
 	out := make(map[int]int, len(inputs))
 	for _, in := range inputs {
+		if in.ID == s.refuseID {
+			return nil, errors.Errorf("%w: no JSON", classifier.ErrInvalidResponse)
+		}
 		out[in.ID] = s.replyScores[in.ReplyBody]
 	}
 	return out, nil
@@ -191,15 +196,8 @@ func checkCachedRating(t *testing.T, m *Monitor, stub *stubClassifier, parent db
 	}
 }
 
-func TestBackfillReplyBatchPersistsScoresAndFallbacks(t *testing.T) {
-	t.Chdir(t.TempDir())
-	stub := &stubClassifier{
-		model:       "hy4-flash",
-		replyScores: map[string]int{"недооц": 8},
-	}
-	m := newWatcher(t, &historyClient{})
-	m.classifier = stub
-
+func seedBackfillReplies(t *testing.T, m *Monitor) {
+	t.Helper()
 	if _, err := db.SaveMessage(&tg.Message{ID: 1, Date: 100, FromID: &tg.PeerUser{UserID: 1}, Message: "pic"}, 10, m.db); err != nil {
 		t.Fatal(err)
 	}
@@ -213,6 +211,75 @@ func TestBackfillReplyBatchPersistsScoresAndFallbacks(t *testing.T) {
 		}
 	}
 
+}
+
+func TestBackfillReplyPassIsolatesRefusal(t *testing.T) {
+	t.Chdir(t.TempDir())
+	m := newWatcher(t, &historyClient{})
+	seedBackfillReplies(t, m)
+	stub := &stubClassifier{model: "hy4-flash", replyScores: map[string]int{"недооц": 8}, refuseID: 4}
+	m.classifier = stub
+	cursors := []int{0}
+	n := m.backfillReplyPass(t.Context(), []int64{10}, cursors, &atomic.Bool{})
+	if n != 5 || cursors[0] != 2 {
+		t.Fatalf("processed %d, cursor %d; want 5, 2", n, cursors[0])
+	}
+	models := make(map[int]string)
+	scores, err := db.LoadParentReplyScores(m.db, 10, 1, models)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := 2; id <= 6; id++ {
+		score, model := 8, stub.model
+		if id == 4 {
+			score, model = 0, "refused"
+		}
+		if scores[id] != score || models[id] != model {
+			t.Errorf("reply %d: got %d/%s, want %d/%s", id, scores[id], models[id], score, model)
+		}
+	}
+	checkBackfillPhraseCounts(t, m)
+}
+
+func checkBackfillPhraseCounts(t *testing.T, m *Monitor) {
+	t.Helper()
+	var positive, neutral int
+	row := m.db.QueryRow("SELECT posCount, noneCount FROM phrase_fallbacks WHERE phrase = 'недооц'")
+	if err := row.Scan(&positive, &neutral); err != nil {
+		t.Fatal(err)
+	}
+	if positive != 4 || neutral != 0 {
+		t.Fatalf("phrase counts = %d positive, %d neutral; want 4, 0", positive, neutral)
+	}
+}
+
+func TestBackfillReplyPassRetriesOutage(t *testing.T) {
+	t.Chdir(t.TempDir())
+	m := newWatcher(t, &historyClient{})
+	seedBackfillReplies(t, m)
+	stub := &stubClassifier{fail: true}
+	m.classifier = stub
+	cursors := []int{7}
+	n := m.backfillReplyPass(t.Context(), []int64{10}, cursors, &atomic.Bool{})
+	if n != 0 || cursors[0] != 7 || stub.replyCalls != 1 {
+		t.Fatalf("processed %d, cursor %d, calls %d; want 0, 7, 1", n, cursors[0], stub.replyCalls)
+	}
+	scores, err := db.GetReplyScoresForParent(m.db, 10, 1)
+	if err != nil || len(scores) != 0 {
+		t.Fatalf("scores after outage = %v, %v; want none", scores, err)
+	}
+}
+
+func TestBackfillReplyBatchPersistsScoresAndFallbacks(t *testing.T) {
+	t.Chdir(t.TempDir())
+	stub := &stubClassifier{
+		model:       "hy4-flash",
+		replyScores: map[string]int{"недооц": 8},
+	}
+	m := newWatcher(t, &historyClient{})
+	m.classifier = stub
+
+	seedBackfillReplies(t, m)
 	n, next, err := m.backfillReplyBatch(t.Context(), 10, 10, 0)
 	if err != nil || n != 5 {
 		t.Fatalf("backfillReplyBatch = %d, %v; want 5", n, err)

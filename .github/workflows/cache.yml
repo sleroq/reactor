@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - feat/stats-and-channel-reactions
     tags:
       - "**"
   workflow_dispatch:

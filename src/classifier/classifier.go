@@ -17,6 +17,8 @@ import (
 	"github.com/go-faster/errors"
 )
 
+var ErrInvalidResponse = errors.New("invalid classifier response")
+
 const (
 	APIChat      = "chat"
 	APISystemOne = "systemone"
@@ -260,11 +262,11 @@ func (c *Client) scoreRepliesChatBatch(ctx context.Context, batch []ReplyInput) 
 	}
 	rawJSON, err := extractJSONObject(content)
 	if err != nil {
-		return nil, errors.Errorf("extracting reply batch json: %w", err)
+		return nil, errors.Errorf("%w: extracting reply batch json: %v", ErrInvalidResponse, err)
 	}
 	var parsed chatBatchPayload
 	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
-		return nil, errors.Errorf("decoding reply batch json: %w", err)
+		return nil, errors.Errorf("%w: decoding reply batch json: %v", ErrInvalidResponse, err)
 	}
 	byID := make(map[int]int, len(parsed.Items))
 	for _, item := range parsed.Items {
@@ -274,7 +276,7 @@ func (c *Client) scoreRepliesChatBatch(ctx context.Context, batch []ReplyInput) 
 	for _, in := range batch {
 		score, ok := byID[in.ID]
 		if !ok {
-			return nil, errors.Errorf("classifier omitted reply id %d", in.ID)
+			return nil, errors.Errorf("%w: classifier omitted reply id %d", ErrInvalidResponse, in.ID)
 		}
 		out[in.ID] = score
 	}

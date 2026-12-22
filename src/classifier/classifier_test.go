@@ -2,6 +2,7 @@ package classifier
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -66,6 +67,39 @@ func TestScoreRepliesChatBatchAndChunking(t *testing.T) {
 		if got[id] != w {
 			t.Errorf("id %d: got %d, want %d", id, got[id], w)
 		}
+	}
+}
+
+func TestScoreRepliesChatErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		content string
+		invalid bool
+	}{
+		{"refusal", 200, "Sorry, I cannot answer this question.", true},
+		{"malformed", 200, "{bad}", true},
+		{"omitted", 200, "{}", true},
+		{"rate limit", 429, "", false},
+		{"unavailable", 503, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{"message": map[string]string{"content": tc.content}}},
+				})
+			}))
+			defer srv.Close()
+			client, err := New(Config{APIKey: "test", BaseURL: srv.URL, Model: "hy4-flash", HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.ScoreReplies(t.Context(), []ReplyInput{{ID: 1}})
+			if err == nil || errors.Is(err, ErrInvalidResponse) != tc.invalid {
+				t.Fatalf("error = %v; want invalid response = %t", err, tc.invalid)
+			}
+		})
 	}
 }
 

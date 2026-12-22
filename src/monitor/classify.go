@@ -183,8 +183,7 @@ func (m Monitor) classifyUnknownEmoji(ctx context.Context, norm string, scores *
 }
 
 func (m Monitor) classifyUncachedReplies(ctx context.Context, msg db.Message, replies []db.Message, scores *scoreContext) {
-	var inputs []classifier.ReplyInput
-	byID := make(map[int]db.Message)
+	var pairs []db.ReplyPair
 	for _, reply := range replies {
 		if !isClassifiableReply(reply, msg) {
 			continue
@@ -192,45 +191,31 @@ func (m Monitor) classifyUncachedReplies(ctx context.Context, msg db.Message, re
 		if _, ok := scores.replyScores[reply.ID]; ok {
 			continue
 		}
-		input := classifier.ReplyInput{
-			ID:          reply.ID,
+		pair := db.ReplyPair{
+			ChatID: msg.ChatID, ParentID: msg.ID, ReplyID: reply.ID,
 			ParentBody:  msg.Body,
 			ParentPhoto: msg.WithPhoto,
 			ParentFwd:   msg.FwdFromChannel != 0 || msg.FwdFromUser != 0,
 			ReplyBody:   reply.Body,
 		}
-		inputs = append(inputs, input)
-		byID[reply.ID] = reply
+		pairs = append(pairs, pair)
 	}
-	if len(inputs) == 0 {
+	if len(pairs) == 0 {
 		return
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	classified, err := m.classifier.ScoreReplies(callCtx, inputs)
-	cancel()
+	rows, err := m.scoreReplyPairs(ctx, pairs, 30*time.Second)
 	if err != nil {
 		m.logger.Warnw("reply classification failed, using fallback",
-			"chat", msg.ChatID, "message", msg.ID, "count", len(inputs), "error", err)
+			"chat", msg.ChatID, "message", msg.ID, "count", len(pairs), "error", err)
 		return
 	}
 
-	rows := make([]db.ReplyScore, 0, len(classified))
-	for replyID, score := range classified {
-		reply := byID[replyID]
-		scores.replyScores[replyID] = score
-		row := db.ReplyScore{
-			ChatID:    msg.ChatID,
-			MessageID: replyID,
-			ParentID:  msg.ID,
-			Score:     score,
-			Model:     m.classifier.Model(),
-			Phrase:    helpers.NormalizeShortPhrase(reply.Body),
-		}
+	for _, row := range rows {
+		scores.replyScores[row.MessageID] = row.Score
 		if scores.trace != nil {
-			scores.trace.models[replyID] = row.Model
+			scores.trace.models[row.MessageID] = row.Model
 		}
-		rows = append(rows, row)
 	}
 	if err := db.SaveReplyScores(m.db, rows); err != nil {
 		m.logger.Warnw("saving reply scores failed", "chat", msg.ChatID, "message", msg.ID, "error", err)
@@ -359,6 +344,49 @@ func (m Monitor) backfillReplyPass(ctx context.Context, ids []int64, cursors []i
 	return processed
 }
 
+func (m Monitor) scoreReplyPairs(ctx context.Context, pairs []db.ReplyPair, timeout time.Duration) ([]db.ReplyScore, error) {
+	inputs := make([]classifier.ReplyInput, len(pairs))
+	for i, p := range pairs {
+		inputs[i] = classifier.ReplyInput{
+			ID: p.ReplyID, ParentBody: p.ParentBody, ParentPhoto: p.ParentPhoto,
+			ParentFwd: p.ParentFwd, ReplyBody: p.ReplyBody,
+		}
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	classified, err := m.classifier.ScoreReplies(callCtx, inputs)
+	cancel()
+	if errors.Is(err, classifier.ErrInvalidResponse) {
+		if len(pairs) == 1 {
+			p := pairs[0]
+			m.logger.Warnw("classifier refused reply", "chat", p.ChatID, "message", p.ReplyID, "error", err)
+			return []db.ReplyScore{{ChatID: p.ChatID, MessageID: p.ReplyID, ParentID: p.ParentID, Model: "refused"}}, nil
+		}
+		mid := len(pairs) / 2
+		left, err := m.scoreReplyPairs(ctx, pairs[:mid], timeout)
+		if err != nil {
+			return nil, err
+		}
+		right, err := m.scoreReplyPairs(ctx, pairs[mid:], timeout)
+		if err != nil {
+			return nil, err
+		}
+		return append(left, right...), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	rows := make([]db.ReplyScore, len(pairs))
+	for i, p := range pairs {
+		rows[i] = db.ReplyScore{
+			ChatID: p.ChatID, MessageID: p.ReplyID, ParentID: p.ParentID,
+			Score: classified[p.ReplyID], Model: m.classifier.Model(),
+			Phrase: helpers.NormalizeShortPhrase(p.ReplyBody),
+		}
+	}
+	return rows, nil
+}
+
 // A negative next cursor parks an exhausted chat until the next refresh.
 func (m Monitor) backfillReplyBatch(ctx context.Context, chatID int64, limit, beforeID int) (int64, int, error) {
 	pairs, err := db.UnscoredReplies(m.db, chatID, limit, beforeID)
@@ -366,38 +394,9 @@ func (m Monitor) backfillReplyBatch(ctx context.Context, chatID int64, limit, be
 		return 0, -1, err
 	}
 
-	inputs := make([]classifier.ReplyInput, len(pairs))
-	byID := make(map[int]db.ReplyPair, len(pairs))
-	for i, p := range pairs {
-		inputs[i] = classifier.ReplyInput{
-			ID:          p.ReplyID,
-			ParentBody:  p.ParentBody,
-			ParentPhoto: p.ParentPhoto,
-			ParentFwd:   p.ParentFwd,
-			ReplyBody:   p.ReplyBody,
-		}
-		byID[p.ReplyID] = p
-	}
-
-	callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	classified, err := m.classifier.ScoreReplies(callCtx, inputs)
-	cancel()
+	rows, err := m.scoreReplyPairs(ctx, pairs, 45*time.Second)
 	if err != nil {
 		return 0, 0, errors.Errorf("scoring backfill replies: %w", err)
-	}
-
-	rows := make([]db.ReplyScore, 0, len(classified))
-	for replyID, score := range classified {
-		pair := byID[replyID]
-		row := db.ReplyScore{
-			ChatID:    pair.ChatID,
-			MessageID: pair.ReplyID,
-			ParentID:  pair.ParentID,
-			Score:     score,
-			Model:     m.classifier.Model(),
-			Phrase:    helpers.NormalizeShortPhrase(pair.ReplyBody),
-		}
-		rows = append(rows, row)
 	}
 	if err := db.SaveReplyScores(m.db, rows); err != nil {
 		return 0, 0, err
