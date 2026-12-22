@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/telegram/message"
@@ -47,14 +46,9 @@ func (b *Bot) ReplyRating(ctx context.Context, peer tg.InputPeerClass, replyID, 
 	return nil
 }
 
-func (b *Bot) ReplyExplain(ctx context.Context, peer tg.InputPeerClass, replyID int, text string) error {
-	header, body, _ := strings.Cut(text, "\n")
+func (b *Bot) ReplyExplain(ctx context.Context, peer tg.InputPeerClass, replyID int, opts ...styling.StyledTextOption) error {
 	sender := message.NewSender(b.api)
-	_, err := sender.To(peer).CloneBuilder().Reply(replyID).StyledText(
-		ctx,
-		styling.Bold(header),
-		styling.Plain("\n"+body),
-	)
+	_, err := sender.To(peer).CloneBuilder().Reply(replyID).StyledText(ctx, opts...)
 	if err != nil {
 		return errors.Errorf("sending rating explanation: %w", err)
 	}

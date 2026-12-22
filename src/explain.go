@@ -1,94 +1,144 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 
+	"github.com/gotd/td/telegram/message/styling"
 	"github.com/sleroq/reactor/src/monitor"
 )
 
-func formatExplanation(x monitor.RatingExplanation) string {
-	lines := []string{fmt.Sprintf("%d / %d · %s", x.Score, x.Threshold, x.Category), formatReactions(x.Reactions)}
-	total := 0
-	for _, reply := range x.Replies {
-		total += reply.Delta
+func formatExplanation(x monitor.RatingExplanation) []styling.StyledTextOption {
+	text := []styling.StyledTextOption{
+		styling.Bold(fmt.Sprintf("%d / %d", x.Score, x.Threshold)), styling.Plain(" · " + x.Category),
 	}
-	summary := fmt.Sprintf("Replies %+d", total)
-	if x.NeutralReplies > 0 {
-		summary += fmt.Sprintf(" · %d neutral", x.NeutralReplies)
-	}
-	if x.SelfReplies > 0 {
-		summary += fmt.Sprintf(" · %d self", x.SelfReplies)
-	}
-	limit := 3
+	text = append(text, formatReactions(x.Reactions)...)
+	text = append(text, formatReplies(x)...)
 	if x.StopWordPenalty != 0 {
-		limit--
+		text = append(text, section("Stop words", x.StopWordPenalty)...)
+		text = append(text, styling.Plain(" "), styling.Italic(fmt.Sprintf("(×%d)", x.StopWordCount)))
 	}
-	if n := len(x.Replies); n > limit {
-		summary += fmt.Sprintf(" · showing %d/%d", limit, n)
-	}
-	lines = append(lines, summary)
-	for _, r := range x.Replies[:min(len(x.Replies), limit)] {
-		lines = append(lines, formatReply(r))
-	}
-	if x.StopWordPenalty != 0 {
-		lines = append(lines, fmt.Sprintf("Stop words ×%d: %+d", x.StopWordCount, x.StopWordPenalty))
-	}
-	return strings.Join(lines, "\n")
+	return text
 }
 
-func formatReply(r monitor.ReplyExplanation) string {
-	points := fmt.Sprintf("%+d", r.Points)
-	if r.Delta != r.Points || r.Cap != 0 {
-		points += fmt.Sprintf(" → %+d", r.Delta)
+func formatDelta(n int) string {
+	if n == 0 {
+		return "0"
 	}
-	if r.Cap != 0 {
-		points += fmt.Sprintf(" (cap %+d)", r.Cap)
-	}
-	source := strings.Join(strings.Fields(r.Source), " ")
-	return fmt.Sprintf("“%s” %s · %.20s", r.Snippet, points, source)
+	return fmt.Sprintf("%+d", n)
 }
 
-func formatReactions(groups []monitor.ReactionExplanation) string {
+func section(title string, total int) []styling.StyledTextOption {
+	return []styling.StyledTextOption{
+		styling.Plain("\n\n"), styling.Bold(title), styling.Plain(" "), styling.Code(formatDelta(total)),
+	}
+}
+
+func formatReactions(groups []monitor.ReactionExplanation) []styling.StyledTextOption {
 	total := 0
-	var parts []string
-	const limit = 3
 	for _, g := range groups {
 		total += g.Total
 	}
-	// Keep Stars and model explanations visible ahead of routine reactions.
+	text := section("Reactions", total)
+	const limit = 4
+	shown := 0
+	// Keep Stars and reasons visible ahead of routine reactions.
 	for _, detailed := range []bool{true, false} {
 		for _, g := range groups {
-			if len(parts) == limit {
+			if shown == limit {
 				break
 			}
 			if detailed != (g.PaidStars > 0 || g.Reason != "") {
 				continue
 			}
-			parts = append(parts, formatReaction(g))
+			text = append(text, formatReaction(g)...)
+			shown++
 		}
 	}
 	if len(groups) > limit {
-		parts = append(parts, fmt.Sprintf("%d more", len(groups)-limit))
+		text = append(text, styling.Plain("\n• "), styling.Italic(fmt.Sprintf("+%d more", len(groups)-limit)))
 	}
-	return strings.Join(append([]string{fmt.Sprintf("Reactions %+d", total)}, parts...), " · ")
+	return text
 }
 
-func formatReaction(g monitor.ReactionExplanation) string {
-	emoji := g.Emoji
-	if emoji == "" {
-		emoji = "?"
-	}
-	source := g.Source
-	if g.Custom && !strings.HasPrefix(source, "custom ") {
-		source = "custom " + source
-	}
-	if g.Reason != "" {
-		source += fmt.Sprintf(": %.60s", strings.Join(strings.Fields(g.Reason), " "))
-	}
+func formatReaction(g monitor.ReactionExplanation) []styling.StyledTextOption {
 	count := g.Count
 	if g.PaidStars > 0 {
 		count = g.PaidStars
 	}
-	return fmt.Sprintf("%s×%d %+d %s", emoji, count, g.Total, source)
+	text := []styling.StyledTextOption{
+		styling.Plain(fmt.Sprintf("\n• %s×%d ", cmp.Or(g.Emoji, "?"), count)), styling.Code(formatDelta(g.Total)),
+	}
+	switch {
+	case g.PaidStars > 0:
+		return append(text, styling.Plain(" — "), styling.Italic("paid"))
+	case g.Reason != "":
+		if reason := cleanReason(g.Reason); reason != "" {
+			return append(text, styling.Plain(" — "), styling.Italic(reason))
+		}
+	case g.Custom && g.Source == "fallback":
+		return append(text, styling.Plain(" "), styling.Italic("(custom fallback)"))
+	case g.Custom:
+		return append(text, styling.Plain(" "), styling.Italic("(custom)"))
+	case g.Source == "fallback" || g.Source == "manual":
+		return append(text, styling.Plain(" "), styling.Italic("("+g.Source+")"))
+	}
+	return text
+}
+
+func cleanReason(reason string) string {
+	reason = strings.Join(strings.Fields(reason), " ")
+	for _, prefix := range []string{"context:", "custom model:"} {
+		reason = strings.TrimSpace(strings.TrimPrefix(reason, prefix))
+	}
+	return fmt.Sprintf("%.60s", reason)
+}
+
+func formatReplies(x monitor.RatingExplanation) []styling.StyledTextOption {
+	total := 0
+	for _, r := range x.Replies {
+		total += r.Delta
+	}
+	text := section("Replies", total)
+	var notes []string
+	if x.NeutralReplies > 0 {
+		notes = append(notes, fmt.Sprintf("%d neutral", x.NeutralReplies))
+	}
+	if x.SelfReplies > 0 {
+		notes = append(notes, fmt.Sprintf("%d self", x.SelfReplies))
+	}
+	limit := 4
+	if x.StopWordPenalty != 0 {
+		limit--
+	}
+	if n := len(x.Replies); n > limit {
+		notes = append(notes, fmt.Sprintf("showing %d/%d", limit, n))
+	}
+	if len(notes) > 0 {
+		text = append(text, styling.Italic(" ("+strings.Join(notes, ", ")+")"))
+	}
+	for _, r := range x.Replies[:min(len(x.Replies), limit)] {
+		text = append(text, formatReply(r)...)
+	}
+	return text
+}
+
+func formatReply(r monitor.ReplyExplanation) []styling.StyledTextOption {
+	points := formatDelta(r.Points)
+	if r.Delta != r.Points || r.Cap != 0 {
+		points += " → " + formatDelta(r.Delta)
+	}
+	text := []styling.StyledTextOption{styling.Plain("\n• “" + r.Snippet + "” "), styling.Code(points)}
+	var notes []string
+	if r.Cap != 0 {
+		notes = append(notes, "cap "+formatDelta(r.Cap))
+	}
+	if r.Source == "regex" || r.Source == "phrase" {
+		notes = append(notes, r.Source)
+	}
+	if len(notes) > 0 {
+		text = append(text, styling.Italic(" ("+strings.Join(notes, ", ")+")"))
+	}
+	return text
 }
