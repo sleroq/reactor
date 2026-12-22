@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS backfill_meta (key TEXT PRIMARY KEY, value TEXT NOT N
 // Keep one post's reactions in insertion order, with a bounded window of context scores.
 func VisitVoterReactions(ctx context.Context, tx *sql.Tx, chat int64, visit func([]Reaction, map[string]EmojiScoreEntry)) error {
 	const query = `SELECT r.messageId,r.userId,coalesce(r.emoticon,''),coalesce(r.documentId,0),r.paidStars,r.sentDate,m.sentDate
- FROM reactions r JOIN messages m ON m.chatId=r.chatId AND m.id=r.messageId
+ FROM reactions r JOIN live_messages m ON m.chatId=r.chatId AND m.id=r.messageId
  WHERE r.chatId=? AND r.userId>0 AND r.userId!=m.userId ORDER BY r.messageId,r.rowid`
 	rows, err := tx.QueryContext(ctx, query, chat)
 	if err != nil {
@@ -117,8 +117,8 @@ func scanVoterReaction(rows *sql.Rows) (Reaction, error) {
 
 func VisitVoterReplies(ctx context.Context, tx *sql.Tx, chat int64, visit func(time.Time, int64, int)) error {
 	const query = `SELECT rep.sentDate,rep.userId,rs.score FROM reply_scores rs
- JOIN messages rep ON rep.chatId=rs.chatId AND rep.id=rs.messageId
- JOIN messages par ON par.chatId=rs.chatId AND par.id=rs.parentId
+ JOIN live_messages rep ON rep.chatId=rs.chatId AND rep.id=rs.messageId
+ JOIN live_messages par ON par.chatId=rs.chatId AND par.id=rs.parentId
  WHERE rs.chatId=? AND rs.score!=0 AND rep.userId>0 AND rep.userId!=par.userId`
 	rows, err := tx.QueryContext(ctx, query, chat)
 	if err != nil {

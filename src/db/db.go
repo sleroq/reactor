@@ -107,11 +107,12 @@ func SaveMessage(msg *tg.Message, chatID int64, db *sql.DB) (Message, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, err = tx.Exec(`
+	result, err := tx.Exec(`
 		insert into messages (
 			id, sentDate, chatId, replyTo, fwdFromUser, fwdFromChannel,
 			withPhoto, userId, body, groupedId
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) select ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+		where not exists (select 1 from deleted_messages where chatId=?3 and messageId=?1)
 		on conflict(id, chatId) do update set userId = excluded.userId
 		where messages.userId = 0`,
 		message.ID, message.SentDate, message.ChatID, message.ReplyTo,
@@ -121,9 +122,15 @@ func SaveMessage(msg *tg.Message, chatID int64, db *sql.DB) (Message, error) {
 		return Message{}, errors.Errorf("saving message to database: %w", err)
 	}
 
-	// Only new or repaired messages need a rating pass, not unchanged replays.
-	_, err = tx.Exec(`insert or ignore into rating_queue(chatId, messageId)
-		select ?, ? where changes() > 0`, chatID, msg.ID)
+	// Only new or repaired messages need work, not unchanged or deleted replays.
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return Message{}, err
+	}
+	if changed == 0 {
+		return message, nil
+	}
+	_, err = tx.Exec(`insert or ignore into rating_queue(chatId, messageId) values (?, ?)`, chatID, msg.ID)
 	if err != nil {
 		return Message{}, errors.Errorf("queueing message for rating: %w", err)
 	}
@@ -187,12 +194,16 @@ func UpdateForwarded(db *sql.DB, chatID int64, messageID int) error {
 }
 
 func ScanMessageRows(rows *sql.Rows) ([]Message, error) {
+	return scanMessageRows(rows, false)
+}
+
+func scanMessageRows(rows *sql.Rows, queued bool) ([]Message, error) {
 	defer func() { _ = rows.Close() }()
 
 	var messages []Message
 	for rows.Next() {
 		var message Message
-		err := rows.Scan(
+		fields := []any{
 			&message.ID,
 			&message.UpdatedAt,
 			&message.SentDate,
@@ -205,8 +216,11 @@ func ScanMessageRows(rows *sql.Rows) ([]Message, error) {
 			&message.UserID,
 			&message.Body,
 			&message.GroupedID,
-		)
-		if err != nil {
+		}
+		if queued {
+			fields = append(fields, &message.ratingJob, &message.HasRating)
+		}
+		if err := rows.Scan(fields...); err != nil {
 			return nil, errors.Errorf("scanning message row: %w", err)
 		}
 
@@ -222,7 +236,7 @@ func ScanMessageRows(rows *sql.Rows) ([]Message, error) {
 func GetMessage(db *sql.DB, chatID int64, msgID int) (Message, error) {
 	msgRows, err := db.Query(`
 		select *
-		from messages
+		from live_messages
 		where id = :messageID
 			and chatId = :chatID
 	`, msgID, chatID)
@@ -245,7 +259,7 @@ func GetMessage(db *sql.DB, chatID int64, msgID int) (Message, error) {
 func GetReplies(db *sql.DB, chatID int64, replyTo int) ([]Message, error) {
 	msgRows, err := db.Query(`
 		select *
-		from messages
+		from live_messages
 		where replyTo = :messageID
 			and chatId = :chatID
 	`, replyTo, chatID)
@@ -258,7 +272,7 @@ func GetReplies(db *sql.DB, chatID int64, replyTo int) ([]Message, error) {
 
 func GetMessagesBetween(db *sql.DB, chatID int64, start, end time.Time) ([]Message, error) {
 	msgRows, err := db.Query(`
-		select * from messages
+		select * from live_messages
 		where sentDate >= :startDate
 			and sentDate <= :endDate
 			and chatId = :chatID
@@ -275,7 +289,7 @@ const selectReactions = `SELECT r.chatId, r.messageId, r.userId, coalesce(r.emot
 
 func GetReactionsForMessagesBetween(db *sql.DB, chatID int64, start, end time.Time) ([]Reaction, error) {
 	rows, err := db.Query(selectReactions+`
-		join messages m on m.id = r.messageId and m.chatId = r.chatId
+		join live_messages m on m.id = r.messageId and m.chatId = r.chatId
 		where m.chatId = :chatID
 			and m.sentDate >= :startDate
 			and m.sentDate <= :endDate
@@ -316,8 +330,8 @@ func scanReactions(rows *sql.Rows) ([]Reaction, error) {
 func GetRepliesForMessagesBetween(db *sql.DB, chatID int64, start, end time.Time) ([]Message, error) {
 	rows, err := db.Query(`
 		select reply.*
-		from messages reply
-		join messages parent on parent.id = reply.replyTo and parent.chatId = reply.chatId
+		from live_messages reply
+		join live_messages parent on parent.id = reply.replyTo and parent.chatId = reply.chatId
 		where parent.chatId = :chatID
 			and parent.sentDate >= :startDate
 			and parent.sentDate <= :endDate
@@ -387,6 +401,10 @@ type Message struct {
 	UserID         int64
 	Body           string
 	GroupedID      int64
+
+	// Populated only by DueRatings.
+	ratingJob int64
+	HasRating bool
 }
 
 type Reaction struct {
@@ -497,7 +515,7 @@ func setupSchema(db *sql.DB) error {
 	if err := setupScores(db); err != nil {
 		return errors.Errorf("creating score tables: %w", err)
 	}
-	return nil
+	return setupDeletions(db)
 }
 
 func setupReactions(db *sql.DB) error {

@@ -111,7 +111,7 @@ func LegacyChats(ctx context.Context, db *sql.DB) (map[int64]bool, error) {
 // Read one bounded ID range, including replies outside it. All cursors close
 // before writing so the single writer connection is never acquired twice.
 func LegacyBatch(db *sql.DB, chat int64, after int) ([]Message, []Reaction, []Message, error) {
-	rows, err := db.Query(`SELECT * FROM messages WHERE chatId=? AND id>? ORDER BY id LIMIT 2000`, chat, after)
+	rows, err := db.Query(`SELECT * FROM live_messages WHERE chatId=? AND id>? ORDER BY id LIMIT 2000`, chat, after)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -128,7 +128,7 @@ func LegacyBatch(db *sql.DB, chat int64, after int) ([]Message, []Reaction, []Me
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	rows, err = db.Query(`SELECT * FROM messages WHERE chatId=? AND replyTo>? AND replyTo<=?`, chat, after, last)
+	rows, err = db.Query(`SELECT * FROM live_messages WHERE chatId=? AND replyTo>? AND replyTo<=?`, chat, after, last)
 	if err != nil {
 		return nil, nil, nil, err
 	}

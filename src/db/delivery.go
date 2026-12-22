@@ -105,7 +105,7 @@ func queueBatch(tx *sql.Tx, msg Message, destinations []string, noQuote bool, ca
 	}
 	for _, dest := range destinations {
 		_, err = tx.Exec(`insert into pending_deliveries(chatId, groupedId, singleId, destination, messageId, noQuote, category, score, threshold)
-				select chatId, groupedId, ?3, ?4, id, ?5, ?6, ?7, ?8 from messages where `+members(msg)+` on conflict do nothing`,
+				select chatId, groupedId, ?3, ?4, id, ?5, ?6, ?7, ?8 from live_messages where `+members(msg)+` on conflict do nothing`,
 			msg.ChatID, msg.GroupedID, single, dest, noQuote, category, score, threshold)
 		if err != nil {
 			return err

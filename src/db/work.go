@@ -53,7 +53,7 @@ func InitHistory(db *sql.DB, chat int64, since time.Time) error {
 	}
 	if n > 0 {
 		_, err = tx.Exec(`INSERT OR IGNORE INTO rating_queue(chatId,messageId)
- SELECT chatId,id FROM messages WHERE chatId=? AND sentDate>=?`, chat, since)
+ SELECT chatId,id FROM live_messages WHERE chatId=? AND sentDate>=?`, chat, since)
 		if err != nil {
 			return err
 		}
@@ -121,20 +121,26 @@ func advanceHead(tx *sql.Tx, chat int64, after, newest, oldest int) error {
 }
 
 func DueRatings(db *sql.DB, chat int64, now, cutoff time.Time, recent bool) ([]Message, error) {
-	rows, err := db.Query(`SELECT m.* FROM rating_queue q JOIN messages m ON m.chatId=q.chatId AND m.id=q.messageId
+	rows, err := db.Query(`SELECT m.*,q.rowid,
+ EXISTS(SELECT 1 FROM message_ratings r WHERE r.chatId=m.chatId AND r.messageId=m.id)
+ FROM rating_queue q JOIN messages m ON m.chatId=q.chatId AND m.id=q.messageId
  WHERE q.chatId=? AND q.due<=? AND (m.sentDate>=?)=? ORDER BY q.due,m.id DESC LIMIT 90`, chat, now.Unix(), cutoff, recent)
 	if err != nil {
 		return nil, err
 	}
-	return ScanMessageRows(rows)
+	return scanMessageRows(rows, true)
 }
 
+// A deleted reply replaces the parent's queue row. Don't let an older
+// in-flight rating postpone or cancel that new pass.
 func FinishRating(db *sql.DB, msg Message, next time.Time) error {
 	if next.IsZero() {
-		_, err := db.Exec(`DELETE FROM rating_queue WHERE chatId=? AND messageId=?`, msg.ChatID, msg.ID)
+		_, err := db.Exec(`DELETE FROM rating_queue WHERE chatId=? AND messageId=? AND (?3=0 OR rowid=?3)`,
+			msg.ChatID, msg.ID, msg.ratingJob)
 		return err
 	}
-	_, err := db.Exec(`UPDATE rating_queue SET due=? WHERE chatId=? AND messageId=?`, next.Unix(), msg.ChatID, msg.ID)
+	_, err := db.Exec(`UPDATE rating_queue SET due=? WHERE chatId=? AND messageId=? AND (?4=0 OR rowid=?4)`,
+		next.Unix(), msg.ChatID, msg.ID, msg.ratingJob)
 	return err
 }
 

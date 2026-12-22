@@ -16,6 +16,27 @@ import (
 	"go.uber.org/zap"
 )
 
+func registerSourceUpdates(dispatcher tg.UpdateDispatcher, sources []tg.InputPeerChannel, database *sql.DB, cancel context.CancelCauseFunc) {
+	dispatcher.OnNewChannelMessage(func(_ context.Context, _ tg.Entities, u *tg.UpdateNewChannelMessage) error {
+		err := ChannelMessageHandler(u.Message, sources, database)
+		if err != nil {
+			cancel(errors.Errorf("store live message: %w", err))
+		}
+		return err
+	})
+
+	dispatcher.OnDeleteChannelMessages(func(_ context.Context, _ tg.Entities, u *tg.UpdateDeleteChannelMessages) error {
+		if !monitorsChannel(sources, u.ChannelID) {
+			return nil
+		}
+		err := db.DeleteMessages(database, u.ChannelID, u.Messages)
+		if err != nil {
+			cancel(errors.Errorf("store live deletions: %w", err))
+		}
+		return err
+	})
+}
+
 func ChannelMessageHandler(message tg.MessageClass, sources []tg.InputPeerChannel, database *sql.DB) error {
 	msg, ok := message.(*tg.Message)
 	if !ok {

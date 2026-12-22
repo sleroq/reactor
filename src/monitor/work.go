@@ -238,7 +238,9 @@ func (m Monitor) saveHistoryEntry(chatID int64, p db.HistoryPage, entry tg.Messa
 		}
 		_, err = db.SaveMessage(msg, chatID, m.db)
 		return false, err
-	case *tg.MessageEmpty, *tg.MessageService:
+	case *tg.MessageEmpty:
+		return false, db.DeleteMessages(m.db, chatID, []int{msg.ID})
+	case *tg.MessageService:
 		return false, nil
 	default:
 		return false, errors.Errorf("unexpected history message %T", entry)
@@ -262,22 +264,39 @@ func (m Monitor) reactionBatch(ctx context.Context, chat db.Chat, messages []db.
 			missing = append(missing, msg.ID)
 		}
 	}
+	if len(missing) == 0 {
+		return reactions, nil, nil
+	}
+	return m.fetchMissingReactions(ctx, chat, missing, reactions)
+}
+
+func (m Monitor) fetchMissingReactions(ctx context.Context, chat db.Chat, missing []int, reactions map[int]tg.MessageReactions) (map[int]tg.MessageReactions, map[int]bool, error) {
 	gone := make(map[int]bool)
-	if len(missing) > 0 {
-		part, getErr := m.bot.GetMessages(ctx, chat.ID, chat.AccessHash, missing)
-		if getErr != nil {
-			err = getErr
+	part, err := m.bot.GetMessages(ctx, chat.ID, chat.AccessHash, missing)
+	var deleted []int
+	for _, entry := range part {
+		switch v := entry.(type) {
+		case *tg.Message:
+			reactions[v.ID] = v.Reactions
+		case *tg.MessageEmpty:
+			gone[v.ID] = true
+			deleted = append(deleted, v.ID)
+		case *tg.MessageService:
+			gone[v.ID] = true
 		}
-		for _, entry := range part {
-			switch v := entry.(type) {
-			case *tg.Message:
-				reactions[v.ID] = v.Reactions
-			case *tg.MessageEmpty, *tg.MessageService:
-				gone[entry.GetID()] = true
+	}
+	if deleteErr := db.DeleteMessages(m.db, chat.ID, deleted); deleteErr != nil {
+		return nil, nil, errors.Join(err, deleteErr)
+	}
+	// An incomplete response after a failed RPC is already accounted for.
+	// Don't turn a flood wait into a second, non-retryable error.
+	if err == nil {
+		for _, id := range missing {
+			if _, ok := reactions[id]; !ok && !gone[id] {
+				return reactions, gone, errors.Errorf("missing reaction response for %d", id)
 			}
 		}
 	}
-
 	return reactions, gone, err
 }
 
@@ -305,18 +324,18 @@ func (m Monitor) rateBatch(ctx context.Context, chat db.Chat, messages []db.Mess
 		reaction, ok := reactions[msg.ID]
 		if ok {
 			checkErr := m.evaluate(ctx, chat, msg, reaction)
-			if checkErr == nil {
+			switch {
+			case checkErr == nil:
 				next = m.nextRating(msg, now, recent)
-			} else if !errors.Is(checkErr, db.ErrMessageGone) {
+			case errors.Is(checkErr, db.ErrMessageGone):
+				err = errors.Join(err, db.DeleteMessages(m.db, chat.ID, []int{msg.ID}))
+				continue
+			default:
 				err = errors.Join(err, errors.Errorf("evaluate %d: %w", msg.ID, checkErr))
 				continue
 			}
 		} else if !gone[msg.ID] {
-			// A failed fallback leaves these rows queued. Don't turn a flood
-			// wait into a second, non-retryable "missing response" error.
-			if batchErr == nil {
-				err = errors.Join(err, errors.Errorf("missing reaction response for %d", msg.ID))
-			}
+			// Leave failed fallback lookups queued for retry.
 			continue
 		}
 		if finishErr := db.FinishRating(m.db, msg, next); finishErr != nil {
@@ -382,7 +401,7 @@ func (m Monitor) evaluate(ctx context.Context, chat db.Chat, msg db.Message, upd
 }
 
 func (m Monitor) applyRating(ctx context.Context, chat db.Chat, msg db.Message, rating db.Rating) error {
-	if msg.Forwarded || rating.RatingBreakdown != (RatingBreakdown{}) {
+	if msg.Forwarded || msg.HasRating || rating.RatingBreakdown != (RatingBreakdown{}) {
 		if err := db.SaveRating(m.db, rating); err != nil {
 			return errors.Errorf("saving rating: %w", err)
 		}

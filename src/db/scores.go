@@ -442,6 +442,7 @@ const eligibleReplies = `
  CROSS JOIN messages p ON p.chatId = r.chatId AND p.id = r.replyTo
  LEFT JOIN reply_scores rs ON rs.chatId = r.chatId AND rs.messageId = r.id
  WHERE r.replyTo > 0 AND r.userId != p.userId
+ AND NOT EXISTS (SELECT 1 FROM deleted_messages d WHERE d.chatId=r.chatId AND d.messageId IN (r.id,p.id))
  AND trim(r.body) != '' AND substr(ltrim(r.body), 1, 1) != '/'
 `
 

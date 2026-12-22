@@ -258,13 +258,7 @@ func run(ctx context.Context, options Options, logger *zap.SugaredLogger) (err e
 	}
 	watcher := monitor.New(watcherOptions, botDB, bot.New(userRuntime.api), logger)
 
-	userRuntime.dispatcher.OnNewChannelMessage(func(_ context.Context, _ tg.Entities, u *tg.UpdateNewChannelMessage) error {
-		err := ChannelMessageHandler(u.Message, options.ChatsToMonitor, botDB)
-		if err != nil {
-			cancel(errors.Errorf("store live message: %w", err))
-		}
-		return err
-	})
+	registerSourceUpdates(userRuntime.dispatcher, options.ChatsToMonitor, botDB, cancel)
 
 	commandSessionDir := filepath.Join(options.Env.SessionDir, "command-bot")
 	commandRuntime, err := prepareTelegramRuntime(
