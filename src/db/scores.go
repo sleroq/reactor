@@ -439,11 +439,17 @@ func EnsureClassifierLiveSince(database *sql.DB, now time.Time) (int64, error) {
 
 const eligibleReplies = `
  FROM messages r INDEXED BY messages_chat_reply_id
- JOIN messages p ON p.chatId = r.chatId AND p.id = r.replyTo
+ CROSS JOIN messages p ON p.chatId = r.chatId AND p.id = r.replyTo
  LEFT JOIN reply_scores rs ON rs.chatId = r.chatId AND rs.messageId = r.id
  WHERE r.replyTo > 0 AND r.userId != p.userId
  AND trim(r.body) != '' AND substr(ltrim(r.body), 1, 1) != '/'
 `
+
+func countReplyBackfillQuery(n int) string {
+	placeholders := "?" + strings.Repeat(",?", n-1)
+	return `SELECT count(rs.messageId), count(*) - count(rs.messageId)` + eligibleReplies +
+		` AND r.chatId IN (` + placeholders + ")"
+}
 
 func CountReplyBackfill(database *sql.DB, chatIDs []int64) (scored, remaining int64, err error) {
 	if len(chatIDs) == 0 {
@@ -453,9 +459,7 @@ func CountReplyBackfill(database *sql.DB, chatIDs []int64) (scored, remaining in
 	for i, id := range chatIDs {
 		args[i] = id
 	}
-	placeholders := "?" + strings.Repeat(",?", len(args)-1)
-	query := `SELECT count(rs.messageId), count(*) - count(rs.messageId)` + eligibleReplies +
-		` AND r.chatId IN (` + placeholders + ")"
+	query := countReplyBackfillQuery(len(args))
 	if err := database.QueryRow(query, args...).Scan(&scored, &remaining); err != nil {
 		return 0, 0, errors.Errorf("counting reply backfill: %w", err)
 	}

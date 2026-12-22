@@ -157,26 +157,38 @@ func TestCountReplyBackfill(t *testing.T) {
 	}
 }
 
-func TestReplyCursorPlan(t *testing.T) {
+func TestReplyBackfillPlans(t *testing.T) {
 	database := reactionDatabase(t)
-	rows, err := database.Query("EXPLAIN QUERY PLAN "+unscoredRepliesQuery, 10, 100, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = rows.Close() }()
-	var plan string
-	for rows.Next() {
-		var id, parent, unused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		plan += detail + "\n"
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(plan, "messages_chat_reply_id") || strings.Contains(plan, "TEMP B-TREE") {
-		t.Fatal(plan)
+	for _, tc := range []struct {
+		name, query string
+		args        []any
+	}{
+		{"CountReplyBackfill", countReplyBackfillQuery(3), []any{10, 20, 30}},
+		{"UnscoredReplies", unscoredRepliesQuery, []any{10, 100, 10}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := database.Query("EXPLAIN QUERY PLAN "+tc.query, tc.args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = rows.Close() }()
+			var plan string
+			for rows.Next() {
+				var id, parent, unused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+					t.Fatal(err)
+				}
+				plan += detail + "\n"
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			reply := strings.Index(plan, "r USING INDEX messages_chat_reply_id")
+			parent := strings.Index(plan, "SEARCH p USING INDEX sqlite_autoindex_messages_1 (id=? AND chatId=?)")
+			if reply < 0 || parent <= reply || strings.Contains(plan, "TEMP B-TREE") {
+				t.Fatalf("expected indexed replies before parent PK lookups without a temporary sort:\n%s", plan)
+			}
+		})
 	}
 }
