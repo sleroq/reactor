@@ -9,6 +9,11 @@ import (
 
 func SetupDeliveries(db *sql.DB) error {
 	_, err := db.Exec(`
+		create table if not exists quote_channels (
+			channelId integer primary key check (channelId > 0),
+			title text not null,
+			username text not null
+		);
 		create index if not exists messages_album on messages(chatId, groupedId, id);
 		create table if not exists pending_deliveries (
 			chatId integer not null,
@@ -23,6 +28,7 @@ func SetupDeliveries(db *sql.DB) error {
 	if err != nil {
 		return err
 	}
+
 	for _, column := range []struct{ name, kind string }{
 		{"category", "text"}, {"score", "integer"}, {"threshold", "integer"},
 	} {
@@ -66,15 +72,15 @@ func members(msg Message) string {
 	return `chatId = ?1 and groupedId = ?2`
 }
 
-// QueueDeliveries freezes the destination list and ordered members on first
+// QueueDeliveries freezes attribution, destinations and ordered members on first
 // eligibility. While any rows remain, missing destinations already succeeded.
-func QueueDeliveries(db *sql.DB, msg Message, destinations []string, noQuote bool, category string, score, threshold int) ([]Delivery, error) {
+func QueueDeliveries(db *sql.DB, msg Message, destinations []string, category string, score, threshold int) ([]Delivery, error) {
 	tx, err := db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := queueBatch(tx, msg, destinations, noQuote, category, score, threshold); err != nil {
+	if err := queueBatch(tx, msg, destinations, category, score, threshold); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -83,7 +89,7 @@ func QueueDeliveries(db *sql.DB, msg Message, destinations []string, noQuote boo
 	return pendingDeliveries(db, sameBatch, msg.ChatID, msg.GroupedID, singleID(msg))
 }
 
-func queueBatch(tx *sql.Tx, msg Message, destinations []string, noQuote bool, category string, score, threshold int) error {
+func queueBatch(tx *sql.Tx, msg Message, destinations []string, category string, score, threshold int) error {
 	single := singleID(msg)
 	var pending, forwarded bool
 	err := tx.QueryRow(`select exists(select 1 from pending_deliveries where `+sameBatch+`),
@@ -105,8 +111,10 @@ func queueBatch(tx *sql.Tx, msg Message, destinations []string, noQuote bool, ca
 	}
 	for _, dest := range destinations {
 		_, err = tx.Exec(`insert into pending_deliveries(chatId, groupedId, singleId, destination, messageId, noQuote, category, score, threshold)
-				select chatId, groupedId, ?3, ?4, id, ?5, ?6, ?7, ?8 from live_messages where `+members(msg)+` on conflict do nothing`,
-			msg.ChatID, msg.GroupedID, single, dest, noQuote, category, score, threshold)
+				select chatId, groupedId, ?3, ?4, id,
+					not exists(select 1 from quote_channels where channelId = ?5), ?6, ?7, ?8
+				from live_messages where `+members(msg)+` on conflict do nothing`,
+			msg.ChatID, msg.GroupedID, single, dest, msg.FwdFromChannel, category, score, threshold)
 		if err != nil {
 			return err
 		}

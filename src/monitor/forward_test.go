@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"database/sql"
 	"slices"
 	"testing"
 
@@ -24,18 +25,12 @@ func TestAlbumDeliveryRestart(t *testing.T) {
 	database, err := db.SetupDB()
 	requireNoError(t, err)
 	chat := db.Chat{ID: 1}
-	for _, source := range []int64{1, 2} {
-		for _, id := range []int{9, 7} {
-			_, err := db.SaveMessage(&tg.Message{ID: id, GroupedID: 77, FromID: &tg.PeerUser{UserID: 42}}, source, database)
-			requireNoError(t, err)
-		}
-	}
-	msg, err := db.GetMessage(database, 1, 9)
-	requireNoError(t, err)
+	msg := saveTestAlbum(t, database)
 
 	calls := map[int64][][]int64{}
 	client := albumTimeoutClient(t, calls)
-	m := Monitor{db: database, bot: client, options: Options{NoQuoteWhitelist: []int64{42}, Chats: Chats{Destinations: []tg.InputPeerClass{
+	requireNoError(t, db.SetChannelQuoted(database, db.QuoteChannel{ID: 81}, true))
+	m := Monitor{db: database, bot: client, options: Options{Chats: Chats{Destinations: []tg.InputPeerClass{
 		&tg.InputPeerChannel{ChannelID: 10}, &tg.InputPeerChannel{ChannelID: 20},
 	}}}}
 	if err := m.forward(t.Context(), chat, msg, 44, 35); err == nil {
@@ -49,7 +44,12 @@ func TestAlbumDeliveryRestart(t *testing.T) {
 	m.db, err = db.SetupDB()
 	requireNoError(t, err)
 	defer func() { _ = m.db.Close() }()
-	m.options.NoQuoteWhitelist = nil
+	channels, err := db.QuotedChannels(m.db)
+	requireNoError(t, err)
+	if !slices.Equal(channels, []db.QuoteChannel{{ID: 81}}) {
+		t.Fatalf("quote list after restart: %v", channels)
+	}
+	requireNoError(t, db.SetChannelQuoted(m.db, db.QuoteChannel{ID: 81}, false))
 	slices.Reverse(m.options.Chats.Destinations)
 	requireNoError(t, m.resumeDeliveries(t.Context(), chat))
 	requireNoError(t, m.forward(t.Context(), chat, msg, 44, 35))
@@ -58,6 +58,22 @@ func TestAlbumDeliveryRestart(t *testing.T) {
 	}
 
 	checkAlbumForwards(t, &m)
+}
+
+func saveTestAlbum(t *testing.T, database *sql.DB) db.Message {
+	t.Helper()
+	for _, source := range []int64{1, 2} {
+		for _, id := range []int{9, 7} {
+			_, err := db.SaveMessage(&tg.Message{
+				ID: id, GroupedID: 77, FromID: &tg.PeerUser{UserID: 42},
+				FwdFrom: tg.MessageFwdHeader{FromID: &tg.PeerChannel{ChannelID: 81}},
+			}, source, database)
+			requireNoError(t, err)
+		}
+	}
+	msg, err := db.GetMessage(database, 1, 9)
+	requireNoError(t, err)
+	return msg
 }
 
 func albumTimeoutClient(t *testing.T, calls map[int64][][]int64) forwardingClient {
@@ -78,7 +94,7 @@ func checkAlbumForwards(t *testing.T, m *Monitor) {
 	t.Helper()
 	var count int
 	err := m.db.QueryRow(`select count(*) from forwards f join channel_posts p using(destChannelId,destMessageId)
-		where f.chatId = 1 and f.messageId = 7 and f.groupedId = 77 and f.category = 'text'
+		where f.chatId = 1 and f.messageId = 7 and f.groupedId = 77 and f.category = 'forward'
 		and f.score = 44 and f.threshold = 35 and f.noQuote = 0 and f.destMessageId = 50
 		and f.destChannelId in (10,20) and f.destination = 'channel:' || f.destChannelId
 		and p.matchMethod = 'live' and p.sourceChatId = 1 and p.sourceMessageId = 7
@@ -129,6 +145,8 @@ func TestDeliveryCommitFailureReusesRandomID(t *testing.T) {
 	requireNoError(t, err)
 	defer func() { _ = database.Close() }()
 	chat := db.Chat{ID: 10}
+	// User and channel IDs can overlap; only channel forwards retain attribution.
+	requireNoError(t, db.SetChannelQuoted(database, db.QuoteChannel{ID: 42}, true))
 	msg, err := db.SaveMessage(&tg.Message{ID: 1, FromID: &tg.PeerUser{UserID: 42}}, chat.ID, database)
 	requireNoError(t, err)
 	_, err = database.Exec(`create trigger fail_commit before update of forwarded on messages

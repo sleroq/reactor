@@ -26,13 +26,6 @@ func destinationKey(peer tg.InputPeerClass) string {
 }
 
 func (m Monitor) forward(ctx context.Context, chat db.Chat, msg db.Message, score, threshold int) error {
-	noQuote := true
-	for _, id := range m.options.NoQuoteWhitelist {
-		if id == msg.FwdFromChannel || id == msg.FwdFromUser || id == msg.UserID {
-			noQuote = false
-			break
-		}
-	}
 	var keys []string
 	for _, peer := range m.options.Chats.Destinations {
 		key := destinationKey(peer)
@@ -41,7 +34,7 @@ func (m Monitor) forward(ctx context.Context, chat db.Chat, msg db.Message, scor
 		}
 		keys = append(keys, key)
 	}
-	deliveries, err := db.QueueDeliveries(m.db, msg, keys, noQuote, categoryOf(msg).String(), score, threshold)
+	deliveries, err := db.QueueDeliveries(m.db, msg, keys, categoryOf(msg).String(), score, threshold)
 	if err != nil {
 		return errors.Errorf("queueing deliveries: %w", err)
 	}

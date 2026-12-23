@@ -37,7 +37,7 @@ export REACTOR_CHANNEL_ID=""
 export REACTOR_CHANNEL_ACCESS_HASH=""
 ```
 
-Get your Telegram API ID and hash from [my.telegram.org](https://my.telegram.org/apps). On first launch, scan the displayed QR code in Telegram under **Settings → Devices → Link Desktop Device**. If Telegram 2FA is enabled and Reactor runs without an interactive terminal (for example, as a systemd service), set `REACTOR_2FA_PASSWORD`; interactive runs prompt when it is omitted. Create the command bot with @BotFather, set its token as `REACTOR_COMMAND_BOT_TOKEN`, and add it to every monitored chat. The user client monitors and forwards messages; the command bot responds to `/r` and `/help` (including `@BotUsername` mentions).
+Get your Telegram API ID and hash from [my.telegram.org](https://my.telegram.org/apps). On first launch, scan the displayed QR code in Telegram under **Settings → Devices → Link Desktop Device**. If Telegram 2FA is enabled and Reactor runs without an interactive terminal (for example, as a systemd service), set `REACTOR_2FA_PASSWORD`; interactive runs prompt when it is omitted. Create the command bot with @BotFather, set its token as `REACTOR_COMMAND_BOT_TOKEN`, and add it to every monitored chat. The user client monitors and forwards messages; the command bot accepts commands with or without `@BotUsername` mentions.
 
 ## Usage
 
@@ -63,11 +63,10 @@ Get your Telegram API ID and hash from [my.telegram.org](https://my.telegram.org
   </details>
 - <details>
     <summary>
-      Don't remove author for some channels/users
+      Keep attribution for forwarded channel posts
     </summary>
-    <code>
-    export REACTOR_NOQUOTE_WHITELIST="123123,233424"
-    </code>
+
+    Set <code>REACTOR_ADMIN_IDS="123123,233424"</code> to the Telegram user IDs allowed to manage the shared list in monitored supergroups. Admins can reply to a forwarded channel post with <code>/quotelistadd</code> (<code>/qla</code>) or <code>/quotelistremove</code> (<code>/qlr</code>). Use <code>/quotelist</code> (<code>/ql</code>) to see the channels saved in SQLite.
   </details>
 
 ## Licence

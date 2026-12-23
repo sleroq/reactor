@@ -79,7 +79,7 @@ type Environment struct {
 	DestChannelIDs          Int64Slice `env:"REACTOR_CHANNEL_ID,required=true"`
 	DestChannelAccessHashes Int64Slice `env:"REACTOR_CHANNEL_ACCESS_HASH,required=true"`
 
-	NoQuoteWhitelistIDs Int64Slice `env:"REACTOR_NOQUOTE_WHITELIST"`
+	AdminIDs Int64Slice `env:"REACTOR_ADMIN_IDS"`
 
 	Thresholds struct {
 		Text                int `env:"REACTOR_TEXT_THRESHOLD,default=31"`
@@ -275,7 +275,14 @@ func run(ctx context.Context, options Options, logger *zap.SugaredLogger) (err e
 		return runMonitoringClient(runCtx, userRuntime, watcher, options, logger, botDB, gaps, state)
 	}
 	commands := func() error {
-		return runCommandClient(runCtx, commandRuntime, watcher, options, logger, state)
+		handler := commandHandler{
+			logger:   logger,
+			peerDB:   commandRuntime.peerDB,
+			watcher:  watcher,
+			database: botDB,
+			bot:      bot.New(commandRuntime.api),
+		}
+		return runCommandClient(runCtx, commandRuntime, handler, options, logger, state)
 	}
 	runServices(runCtx, cancel, options, state, logger, monitoring, commands)
 	cause := context.Cause(runCtx)
@@ -368,7 +375,6 @@ func (options Options) monitorOptions(logger *zap.SugaredLogger) (monitor.Option
 			Sources:      options.ChatsToMonitor,
 			Destinations: options.DestChannels,
 		},
-		NoQuoteWhitelist:   options.Env.NoQuoteWhitelistIDs,
 		Recover:            options.Env.Recover,
 		NarrowFrequency:    time.Duration(options.Env.CheckFrequency.Narrow) * time.Minute,
 		WideFrequency:      time.Duration(options.Env.CheckFrequency.Wide) * time.Minute,
@@ -451,7 +457,7 @@ func runLiveRecovery(ctx context.Context, monitor func(context.Context) error, u
 func runCommandClient(
 	ctx context.Context,
 	runtime *TelegramRuntime,
-	watcher *monitor.Monitor,
+	handler commandHandler,
 	options Options,
 	logger *zap.SugaredLogger,
 	state *health,
@@ -494,7 +500,8 @@ func runCommandClient(
 				zap.Int64("id", self.ID),
 			)
 			logger.Infow("Command bot connected", "username", self.Username, "id", self.ID)
-			runtime.registerCommandHandlers(watcher, self.Username, options, logger)
+			handler.username = self.Username
+			runtime.registerCommandHandlers(handler, options, logger)
 
 			auth := updates.AuthOptions{IsBot: true, OnStart: func(context.Context) { state.commandStarted() }}
 			return runtime.updatesRecovery.Run(ctx, runtime.api, self.ID, auth)
@@ -506,8 +513,7 @@ func runCommandClient(
 	})
 }
 
-func (r *TelegramRuntime) registerCommandHandlers(watcher *monitor.Monitor, username string, options Options, logger *zap.SugaredLogger) {
-	commands := commandHandler{peerDB: r.peerDB, watcher: watcher, bot: bot.New(r.api), username: username}
+func (r *TelegramRuntime) registerCommandHandlers(commands commandHandler, options Options, logger *zap.SugaredLogger) {
 	log := logger.Named("command_message_handler")
 	handler := func(ctx context.Context, msg tg.MessageClass) error {
 		err := commands.handle(ctx, msg, options, log)
@@ -549,6 +555,11 @@ func prepareOptions() (Options, error) {
 		return Options{}, err
 	}
 
+	for _, id := range environment.AdminIDs {
+		if id <= 0 {
+			return Options{}, errors.Errorf("REACTOR_ADMIN_IDS requires positive Telegram user IDs, got %d", id)
+		}
+	}
 	options := Options{Env: environment}
 	for _, chatID := range environment.WatchedChatIDs {
 		chatID = bareChannelID(chatID)

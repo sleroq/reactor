@@ -49,7 +49,6 @@ type Options struct {
 	ThresholdMaturityAge   time.Duration
 	TargetForwardsPerDay   int
 	Chats                  Chats
-	NoQuoteWhitelist       []int64
 	NarrowRange            time.Duration
 	WideRange              time.Duration
 	NarrowFrequency        time.Duration
