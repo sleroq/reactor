@@ -15,6 +15,7 @@ type RatingBreakdown struct {
 }
 
 type Rating struct {
+	Support Support
 	RatingBreakdown
 	ChatID      int64
 	MessageID   int
@@ -65,13 +66,30 @@ func rekeyAlbum(tx *sql.Tx, msg Message) error {
 }
 
 func SaveRating(db *sql.DB, r Rating) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := saveRating(tx, r, false); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func saveRating(tx *sql.Tx, r Rating, publishing bool) error {
 	if r.GroupedID != 0 {
 		const first = `SELECT min(id) FROM messages WHERE chatId=? AND groupedId=?`
-		if err := db.QueryRow(first, r.ChatID, r.GroupedID).Scan(&r.MessageID); err != nil {
+		if err := tx.QueryRow(first, r.ChatID, r.GroupedID).Scan(&r.MessageID); err != nil {
 			return err
 		}
 	}
-	_, err := db.Exec(upsertRating, r.args()...)
+	if publishing || r.Support.ScoutIDs != nil {
+		if err := saveSupport(tx, r, publishing); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(upsertRating, r.args()...)
 	return err
 }
 

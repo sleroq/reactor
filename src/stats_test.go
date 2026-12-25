@@ -69,6 +69,8 @@ func snapshotReader(t *testing.T) *sql.DB {
  (42,1,987654321012345678,'2024-03-10 12:00:00+00:00',1,2,''),
  (42,2,987654321012345678,'2024-03-10 12:00:01+00:00',1,2,'');
  INSERT INTO held_posts VALUES(42,2,44),(42,3,14);
+ INSERT INTO post_support(chatId,groupedId,singleId,scoutIds,closerId,decidedAt,thresholdReachedAt) VALUES
+ (42,987654321012345678,0,'[7,8]',8,19,17),(42,0,3,'null',NULL,19,18);
  INSERT INTO forwards VALUES
  (42,1,987654321012345678,'channel:55',55,1,10,'photo',44,25,0),
  (42,1,987654321012345678,'channel:99',99,512,20,'photo',44,26,1);
@@ -158,17 +160,18 @@ func checkSnapshotPosts(t *testing.T, records []map[string]any, check func(int, 
 	t.Helper()
 	check(2, `
 	{"type":"post", "messageId":1, "groupedId":"987654321012345678", "category":"photo",
-	"status":"forwarded", "score":44, "peakScore":49, "threshold":26, "reactionsPos":53,
+	"status":"forwarded", "score":44, "peakScore":49, "threshold":26, "closerId":8, "scoutIds":[7,8], "reactionsPos":53,
 	"reactionsNeg":-9, "critiqueNeg":-6, "sympathyNeg":-3, "paidStars":4,
 	"positiveReplies":1, "negativeReplies":1, "repliesPos":8, "repliesNeg":-8, "repliesBonus":0, "stopWordPenalty":0,
+	"thresholdReachedAt":"1970-01-01T00:00:17Z",
 	"forwardedAt":"1970-01-01T00:00:20Z", "noQuote":true, "destChannelId":-1000000000099,
 	"destMessageId":512, "channelReactions":19, "channelReactionsByEmoji":{"❤":12, "🔥":7},
 	"channelViews":412, "channelForwards":3, "channelPostedAt":"1970-01-01T00:00:21Z"}`)
 	check(3, `
 	{"type":"post", "messageId":3, "groupedId":null, "category":"text", "status":"held",
-	"score":14, "peakScore":14, "threshold":null, "reactionsPos":0, "reactionsNeg":0,
+	"score":14, "peakScore":14, "threshold":null, "closerId":null, "scoutIds":null, "reactionsPos":0, "reactionsNeg":0,
 	"critiqueNeg":0, "sympathyNeg":0, "paidStars":0, "negativeReplies":0, "repliesPos":0, "repliesNeg":0,
-	"positiveReplies":0, "repliesBonus":0, "stopWordPenalty":0, "forwardedAt":null,
+	"positiveReplies":0, "repliesBonus":0, "stopWordPenalty":0, "thresholdReachedAt":null, "forwardedAt":null,
 	"noQuote":null, "destChannelId":null, "destMessageId":null, "channelReactions":null,
 	"channelReactionsByEmoji":null, "channelViews":null, "channelForwards":null,
 	"channelPostedAt":null}`)

@@ -361,7 +361,7 @@ func (m Monitor) nextRating(msg db.Message, now time.Time, recent bool) time.Tim
 }
 
 func (m Monitor) evaluate(ctx context.Context, chat db.Chat, msg db.Message, update tg.MessageReactions) error {
-	reactions, err := m.syncReactions(ctx, update, msg, chat.AccessHash)
+	reactions, previous, err := m.syncReactions(ctx, update, msg, chat.AccessHash)
 	if err != nil {
 		return err
 	}
@@ -389,7 +389,8 @@ func (m Monitor) evaluate(ctx context.Context, chat db.Chat, msg db.Message, upd
 	}
 
 	row := db.Rating{
-		RatingBreakdown: rating,
+		RatingBreakdown: rating.RatingBreakdown,
+		Support:         rating.support(msg, threshold, previous, reactions),
 		ChatID:          chat.ID,
 		MessageID:       msg.ID,
 		GroupedID:       msg.GroupedID,
@@ -397,34 +398,43 @@ func (m Monitor) evaluate(ctx context.Context, chat db.Chat, msg db.Message, upd
 		Threshold:       &threshold,
 		EvaluatedAt:     now.Unix(),
 	}
+	if !msg.Forwarded && rating.Score > threshold {
+		row.Support.ThresholdReachedAt = rating.crossingTime(msg, reactions, threshold, now)
+	}
 	return m.applyRating(ctx, chat, msg, row)
 }
 
 func (m Monitor) applyRating(ctx context.Context, chat db.Chat, msg db.Message, rating db.Rating) error {
-	if msg.Forwarded || msg.HasRating || rating.RatingBreakdown != (RatingBreakdown{}) {
-		if err := db.SaveRating(m.db, rating); err != nil {
-			return errors.Errorf("saving rating: %w", err)
+	if !msg.Forwarded && rating.Score > *rating.Threshold {
+		held, err := m.holdForReview(msg, rating)
+		if err != nil {
+			return err
+		}
+		if !held {
+			return m.forward(ctx, chat, msg, rating)
 		}
 	}
-	threshold := *rating.Threshold
-	if msg.Forwarded || rating.Score <= threshold {
+	if !msg.Forwarded && !msg.HasRating && rating.RatingBreakdown == (RatingBreakdown{}) {
 		return nil
 	}
+	if err := db.SaveRating(m.db, rating); err != nil {
+		return errors.Errorf("saving rating: %w", err)
+	}
+	return nil
+}
 
-	// An unrestricted historical replay can flood the destination with years
-	// of old posts. Keep eligible late discoveries for review instead.
+// Historical candidates are scored but must not trigger a delivery.
+func (m Monitor) holdForReview(msg db.Message, rating db.Rating) (bool, error) {
 	held, err := db.HoldHistorical(m.db, msg, rating.Score)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if held {
-		m.logger.Infow("historical post held for review", "chat", chat.ID, "message", msg.ID)
-		return nil
-	}
-	if m.predatesClassifier(msg) {
+		m.logger.Infow("historical post held for review", "chat", msg.ChatID, "message", msg.ID)
+	} else if m.predatesClassifier(msg) {
 		m.logger.Infow("skipping forward for pre-classifier message",
-			"chat", chat.ID, "message", msg.ID, "score", rating.Score, "threshold", threshold)
-		return nil
+			"chat", msg.ChatID, "message", msg.ID, "score", rating.Score, "threshold", *rating.Threshold)
+		return true, nil
 	}
-	return m.forward(ctx, chat, msg, rating.Score, threshold)
+	return held, nil
 }

@@ -20,6 +20,14 @@ func (c forwardingClient) ForwardMessages(_ context.Context, _ db.Chat, peer tg.
 	return c.send(peer.(*tg.InputPeerChannel).ChannelID, messages, ids, noQuote)
 }
 
+func forwardRating() db.Rating {
+	threshold := 35
+	return db.Rating{
+		Score: 44, Category: "text", Threshold: &threshold,
+		EvaluatedAt: 99, Support: db.Support{ScoutIDs: []int64{7, 8}},
+	}
+}
+
 func TestAlbumDeliveryRestart(t *testing.T) {
 	t.Chdir(t.TempDir())
 	database, err := db.SetupDB()
@@ -33,7 +41,7 @@ func TestAlbumDeliveryRestart(t *testing.T) {
 	m := Monitor{db: database, bot: client, options: Options{Chats: Chats{Destinations: []tg.InputPeerClass{
 		&tg.InputPeerChannel{ChannelID: 10}, &tg.InputPeerChannel{ChannelID: 20},
 	}}}}
-	if err := m.forward(t.Context(), chat, msg, 44, 35); err == nil {
+	if err := m.forward(t.Context(), chat, msg, forwardRating()); err == nil {
 		t.Fatal("expected partial failure")
 	}
 	if len(calls[10]) != 1 || len(calls[20]) != 1 || slices.Equal(calls[10][0], calls[20][0]) {
@@ -52,12 +60,13 @@ func TestAlbumDeliveryRestart(t *testing.T) {
 	requireNoError(t, db.SetChannelQuoted(m.db, db.QuoteChannel{ID: 81}, false))
 	slices.Reverse(m.options.Chats.Destinations)
 	requireNoError(t, m.resumeDeliveries(t.Context(), chat))
-	requireNoError(t, m.forward(t.Context(), chat, msg, 44, 35))
+	requireNoError(t, m.forward(t.Context(), chat, msg, forwardRating()))
 	if len(calls[10]) != 2 || len(calls[20]) != 1 || !slices.Equal(calls[10][0], calls[10][1]) {
 		t.Fatalf("retry calls: %v", calls)
 	}
 
 	checkAlbumForwards(t, &m)
+	checkAlbumSupport(t, &m)
 }
 
 func saveTestAlbum(t *testing.T, database *sql.DB) db.Message {
@@ -74,6 +83,17 @@ func saveTestAlbum(t *testing.T, database *sql.DB) db.Message {
 	msg, err := db.GetMessage(database, 1, 9)
 	requireNoError(t, err)
 	return msg
+}
+
+func checkAlbumSupport(t *testing.T, m *Monitor) {
+	t.Helper()
+	var count int
+	const query = `SELECT count(*) FROM post_support WHERE chatId=1 AND groupedId=77 AND singleId=0
+ AND closerId IS NULL AND scoutIds='[7,8]' AND decidedAt=99`
+	requireNoError(t, m.db.QueryRow(query).Scan(&count))
+	if count != 1 {
+		t.Fatalf("got %d decisions", count)
+	}
 }
 
 func albumTimeoutClient(t *testing.T, calls map[int64][][]int64) forwardingClient {
@@ -94,7 +114,7 @@ func checkAlbumForwards(t *testing.T, m *Monitor) {
 	t.Helper()
 	var count int
 	err := m.db.QueryRow(`select count(*) from forwards f join channel_posts p using(destChannelId,destMessageId)
-		where f.chatId = 1 and f.messageId = 7 and f.groupedId = 77 and f.category = 'forward'
+		where f.chatId = 1 and f.messageId = 7 and f.groupedId = 77 and f.category = 'text'
 		and f.score = 44 and f.threshold = 35 and f.noQuote = 0 and f.destMessageId = 50
 		and f.destChannelId in (10,20) and f.destination = 'channel:' || f.destChannelId
 		and p.matchMethod = 'live' and p.sourceChatId = 1 and p.sourceMessageId = 7
@@ -130,7 +150,7 @@ func TestLegacyForwardedAlbum(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := Monitor{db: database, options: Options{Chats: Chats{Destinations: []tg.InputPeerClass{&tg.InputPeerSelf{}}}}}
-	if err := m.forward(t.Context(), db.Chat{ID: 10}, db.Message{ID: 2, ChatID: 10, GroupedID: 99}, 44, 35); err != nil {
+	if err := m.forward(t.Context(), db.Chat{ID: 10}, db.Message{ID: 2, ChatID: 10, GroupedID: 99}, forwardRating()); err != nil {
 		t.Fatal(err)
 	}
 	saved, err := db.GetMessage(database, 10, 2)
@@ -162,13 +182,13 @@ func TestDeliveryCommitFailureReusesRandomID(t *testing.T) {
 	}}
 	m := Monitor{db: database, bot: client}
 	m.options.Chats.Destinations = []tg.InputPeerClass{&tg.InputPeerChannel{ChannelID: 20}}
-	if err := m.forward(t.Context(), chat, msg, 44, 35); err == nil {
+	if err := m.forward(t.Context(), chat, msg, forwardRating()); err == nil {
 		t.Fatal("expected commit error")
 	}
 	if _, err := database.Exec(`drop trigger fail_commit`); err != nil {
 		t.Fatal(err)
 	}
-	requireNoError(t, m.forward(t.Context(), chat, msg, 44, 35))
+	requireNoError(t, m.forward(t.Context(), chat, msg, forwardRating()))
 	if len(attempts) != 2 || attempts[0] != attempts[1] {
 		t.Fatalf("random IDs: %v", attempts)
 	}

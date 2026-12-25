@@ -23,6 +23,7 @@ type Classifier interface {
 }
 
 type scoreContext struct {
+	observe         func(db.Reaction, int)
 	trace           *ratingTrace
 	replyScores     map[int]int
 	phraseFallbacks map[string]int
@@ -51,11 +52,16 @@ func (m Monitor) loadScoreContextForParent(chatID int64, parentID int, trace *ra
 	if err != nil {
 		return scoreContext{}, err
 	}
+	return m.parentScores(scores, chatID, parentID, trace)
+}
+
+func (m Monitor) parentScores(scores scoreContext, chatID int64, parentID int, trace *ratingTrace) (scoreContext, error) {
 	scores.trace = trace
 	var models map[int]string
 	if trace != nil {
 		models = trace.models
 	}
+	var err error
 	scores.replyScores, err = db.LoadParentReplyScores(m.db, chatID, parentID, models)
 	if err != nil {
 		return scoreContext{}, err

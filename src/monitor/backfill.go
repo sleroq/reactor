@@ -37,7 +37,7 @@ func (m Monitor) backfillLocal(ctx context.Context, now time.Time) error {
 			return err
 		}
 	}
-	return nil
+	return m.backfillThresholdTimes(ctx)
 }
 
 func (m Monitor) backfillChat(ctx context.Context, chat int64, watched bool, now time.Time) error {

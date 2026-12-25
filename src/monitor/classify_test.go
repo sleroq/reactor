@@ -187,7 +187,7 @@ func checkCachedRating(t *testing.T, m *Monitor, stub *stubClassifier, parent db
 	for _, pass := range []string{"first", "cached"} {
 		got, err := m.rateMessage(t.Context(), reactions, parent)
 		requireNoError(t, err)
-		if got != want {
+		if got.RatingBreakdown != want {
 			t.Fatalf("%s rateMessage = %+v, want %+v", pass, got, want)
 		}
 		if stub.replyCalls != 1 || stub.emojiCalls != 2 {

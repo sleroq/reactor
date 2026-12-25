@@ -14,7 +14,12 @@ func SetupDeliveries(db *sql.DB) error {
 			title text not null,
 			username text not null
 		);
-		create index if not exists messages_album on messages(chatId, groupedId, id);
+		create table if not exists post_support (
+ chatId integer not null, groupedId integer not null, singleId integer not null,
+ scoutIds text not null, closerId integer, decidedAt integer, thresholdReachedAt integer,
+ primary key(chatId, groupedId, singleId)
+ );
+ create index if not exists messages_album on messages(chatId, groupedId, id);
 		create table if not exists pending_deliveries (
 			chatId integer not null,
 			groupedId integer not null,
@@ -29,17 +34,20 @@ func SetupDeliveries(db *sql.DB) error {
 		return err
 	}
 
-	for _, column := range []struct{ name, kind string }{
-		{"category", "text"}, {"score", "integer"}, {"threshold", "integer"},
+	for _, column := range []struct{ table, name, kind string }{
+		{"pending_deliveries", "category", "text"},
+		{"pending_deliveries", "score", "integer"},
+		{"pending_deliveries", "threshold", "integer"},
+		{"post_support", "thresholdReachedAt", "integer"},
 	} {
 		var exists bool
-		const hasColumn = `select exists(select 1 from pragma_table_info('pending_deliveries') where name = ?)`
-		if err := db.QueryRow(hasColumn, column.name).Scan(&exists); err != nil {
+		const hasColumn = `select exists(select 1 from pragma_table_info(?) where name = ?)`
+		if err := db.QueryRow(hasColumn, column.table, column.name).Scan(&exists); err != nil {
 			return err
 		}
 		if !exists {
-			if _, err := db.Exec(`alter table pending_deliveries add column ` + column.name + ` ` + column.kind); err != nil {
-				return errors.Errorf("adding pending delivery %s: %w", column.name, err)
+			if _, err := db.Exec(`alter table ` + column.table + ` add column ` + column.name + ` ` + column.kind); err != nil {
+				return errors.Errorf("adding %s.%s: %w", column.table, column.name, err)
 			}
 		}
 	}
@@ -74,13 +82,13 @@ func members(msg Message) string {
 
 // QueueDeliveries freezes attribution, destinations and ordered members on first
 // eligibility. While any rows remain, missing destinations already succeeded.
-func QueueDeliveries(db *sql.DB, msg Message, destinations []string, category string, score, threshold int) ([]Delivery, error) {
+func QueueDeliveries(db *sql.DB, msg Message, destinations []string, rating Rating) ([]Delivery, error) {
 	tx, err := db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := queueBatch(tx, msg, destinations, category, score, threshold); err != nil {
+	if err := queueBatch(tx, msg, destinations, rating); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -89,7 +97,7 @@ func QueueDeliveries(db *sql.DB, msg Message, destinations []string, category st
 	return pendingDeliveries(db, sameBatch, msg.ChatID, msg.GroupedID, singleID(msg))
 }
 
-func queueBatch(tx *sql.Tx, msg Message, destinations []string, category string, score, threshold int) error {
+func queueBatch(tx *sql.Tx, msg Message, destinations []string, rating Rating) error {
 	single := singleID(msg)
 	var pending, forwarded bool
 	err := tx.QueryRow(`select exists(select 1 from pending_deliveries where `+sameBatch+`),
@@ -114,12 +122,13 @@ func queueBatch(tx *sql.Tx, msg Message, destinations []string, category string,
 				select chatId, groupedId, ?3, ?4, id,
 					not exists(select 1 from quote_channels where channelId = ?5), ?6, ?7, ?8
 				from live_messages where `+members(msg)+` on conflict do nothing`,
-			msg.ChatID, msg.GroupedID, single, dest, msg.FwdFromChannel, category, score, threshold)
+			msg.ChatID, msg.GroupedID, single, dest, msg.FwdFromChannel, rating.Category, rating.Score, rating.Threshold)
 		if err != nil {
 			return err
 		}
 	}
-	return nil
+	rating.ChatID, rating.MessageID, rating.GroupedID = msg.ChatID, msg.ID, msg.GroupedID
+	return saveRating(tx, rating, true)
 }
 
 func PendingDeliveries(db *sql.DB, chatID int64) ([]Delivery, error) {

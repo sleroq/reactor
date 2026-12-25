@@ -117,19 +117,19 @@ func (m Monitor) UpdateMessage(ctx context.Context, chat tg.InputChannel, msg db
 	return msg, nil
 }
 
-func (m Monitor) syncReactions(ctx context.Context, update tg.MessageReactions, msg db.Message, accessHash int64) ([]db.Reaction, error) {
+func (m Monitor) syncReactions(ctx context.Context, update tg.MessageReactions, msg db.Message, accessHash int64) ([]db.Reaction, []db.Reaction, error) {
 	old, err := db.GetSavedReactions(m.db, msg.ChatID, msg.ID)
 	if err != nil {
-		return nil, errors.Errorf("getting saved reactions: %w", err)
+		return nil, nil, errors.Errorf("getting saved reactions: %w", err)
 	}
 	reactions, err := m.reactionSnapshot(ctx, update, msg, accessHash)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := db.SyncPeerReactions(m.db, old, reactions); err != nil {
-		return nil, errors.Errorf("syncing reactions: %w", err)
+		return nil, nil, errors.Errorf("syncing reactions: %w", err)
 	}
-	return reactions, nil
+	return reactions, old, nil
 }
 
 func (m Monitor) reactionSnapshot(ctx context.Context, update tg.MessageReactions, msg db.Message, accessHash int64) ([]db.Reaction, error) {
@@ -230,21 +230,27 @@ func (m Monitor) asReactions(ctx context.Context, tgReactions []tg.MessagePeerRe
 
 type RatingBreakdown = db.RatingBreakdown
 
-func (m Monitor) rateMessage(ctx context.Context, reactions []db.Reaction, msg db.Message) (RatingBreakdown, error) {
+func (m Monitor) rateMessage(ctx context.Context, reactions []db.Reaction, msg db.Message) (liveRating, error) {
 	return m.rateWithTrace(ctx, reactions, msg, nil)
 }
 
-func (m Monitor) rateWithTrace(ctx context.Context, reactions []db.Reaction, msg db.Message, trace *ratingTrace) (RatingBreakdown, error) {
+func (m Monitor) rateWithTrace(ctx context.Context, reactions []db.Reaction, msg db.Message, trace *ratingTrace) (liveRating, error) {
 	replies, err := db.GetReplies(m.db, msg.ChatID, msg.ID)
 	if err != nil {
-		return RatingBreakdown{}, errors.Errorf("getting replies from database: %w", err)
+		return liveRating{}, errors.Errorf("getting replies from database: %w", err)
 	}
 	scores, err := m.loadScoreContextForParent(msg.ChatID, msg.ID, trace)
 	if err != nil {
-		return RatingBreakdown{}, errors.Errorf("loading cached scores: %w", err)
+		return liveRating{}, errors.Errorf("loading cached scores: %w", err)
 	}
 	m.ensureClassified(ctx, msg, reactions, replies, &scores)
-	return rateMessageBreakdown(reactions, replies, msg, time.Time{}, scores), nil
+	result := liveRating{scores: scores}
+	if !msg.Forwarded && trace == nil {
+		scores.observe = result.observe
+	}
+	result.RatingBreakdown = rateMessageBreakdown(reactions, replies, msg, time.Time{}, scores)
+	result.replies = replies
+	return result, nil
 }
 
 func rateMessageBreakdown(reactions []db.Reaction, replies []db.Message, msg db.Message, cutoff time.Time, scores scoreContext) RatingBreakdown {
@@ -288,6 +294,9 @@ func rateMessageBreakdown(reactions []db.Reaction, replies []db.Message, msg db.
 
 func countReactions(reactions []db.Reaction, cutoff time.Time, scores scoreContext, result *RatingBreakdown) map[int64]int {
 	addReaction := func(reaction db.Reaction, points int) {
+		if scores.observe != nil && !isPaid(reaction) {
+			scores.observe(reaction, points)
+		}
 		result.ReactionsPos += max(0, points)
 		result.ReactionsNeg += min(0, points)
 		result.PaidStars += reaction.PaidStars

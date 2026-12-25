@@ -192,11 +192,13 @@ SELECT json_object(
  'status',CASE WHEN f.messageId IS NOT NULL THEN 'forwarded' WHEN h.messageId IS NOT NULL THEN 'held' ELSE 'evaluated' END,
  'score',coalesce(f.score,r.lastScore,h.rating,0),'peakScore',coalesce(r.peakScore,f.score,h.rating,0),
  'threshold',coalesce(f.threshold,r.lastThreshold),
+ 'closerId',CASE WHEN f.messageId IS NOT NULL THEN s.closerId END,'scoutIds',json(s.scoutIds),
  'reactionsPos',coalesce(r.reactionsPos,0),'reactionsNeg',coalesce(r.reactionsNeg,0),
  'critiqueNeg',coalesce(r.critiqueNeg,0),'sympathyNeg',coalesce(r.sympathyNeg,0),'paidStars',coalesce(r.paidStars,0),
  'positiveReplies',coalesce(r.positiveReplies,0),'negativeReplies',coalesce(r.negativeReplies,0),
  'repliesPos',coalesce(r.repliesPos,0),'repliesNeg',coalesce(r.repliesNeg,0),'repliesBonus',coalesce(r.repliesBonus,0),
  'stopWordPenalty',coalesce(r.stopWordPenalty,0),
+ 'thresholdReachedAt',CASE WHEN f.messageId IS NOT NULL THEN strftime('%Y-%m-%dT%H:%M:%SZ',s.thresholdReachedAt,'unixepoch') END,
  'forwardedAt',strftime('%Y-%m-%dT%H:%M:%SZ',f.forwardedAt,'unixepoch'),
  'noQuote',json(CASE f.noQuote WHEN 1 THEN 'true' WHEN 0 THEN 'false' END),
  'destChannelId',?3-coalesce(c.destChannelId,nullif(f.destChannelId,0)),
@@ -208,6 +210,8 @@ FROM ids i
 LEFT JOIN held h ON h.messageId=i.messageId
 LEFT JOIN messages m ON m.chatId=?1 AND m.id=i.messageId
 LEFT JOIN message_ratings r ON r.chatId=?1 AND r.messageId=i.messageId
+LEFT JOIN post_support s ON s.chatId=?1 AND s.groupedId=coalesce(m.groupedId,0)
+ AND s.singleId=CASE WHEN m.groupedId!=0 THEN 0 ELSE i.messageId END
 LEFT JOIN forwards f ON f.rowid=(
  SELECT rowid FROM forwards WHERE chatId=?1 AND messageId=i.messageId
  ORDER BY destChannelId=?2 DESC, destination LIMIT 1)

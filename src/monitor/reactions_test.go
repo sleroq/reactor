@@ -30,7 +30,7 @@ func TestSyncPaidReactions(t *testing.T) {
 			{PeerID: &tg.PeerUser{UserID: 2}, Reaction: paid},
 		},
 	}
-	got, err := m.syncReactions(t.Context(), update, msg, 1)
+	got, _, err := m.syncReactions(t.Context(), update, msg, 1)
 	if err != nil || len(got) != 5 {
 		t.Fatalf("sync: %+v %v", got, err)
 	}
@@ -126,7 +126,7 @@ func TestExplainReactionCachesAndOfflineRatings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.syncReactions(t.Context(), updates[0].Reactions, msg, 1); err != nil {
+	if _, _, err := m.syncReactions(t.Context(), updates[0].Reactions, msg, 1); err != nil {
 		t.Fatal(err)
 	}
 	want := []ReactionExplanation{
