@@ -82,7 +82,7 @@ func statsHandler(reader *sql.DB, options Options, logger *zap.SugaredLogger) ht
 
 		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		if err := writeSnapshot(ctx, w, tx, chat, dest, meta); err != nil {
+		if err := writeSnapshot(ctx, w, tx, chat, dest, meta, env.Classifier.APIKey != ""); err != nil {
 			// Never append an error or footer to an incomplete stream.
 			logger.Errorw("stream snapshot", "chat", chat, "error", err)
 			panic(http.ErrAbortHandler)
@@ -103,12 +103,13 @@ func snapshotChat(chats []tg.InputPeerChannel, ids []string) (int64, bool) {
 	return id, err == nil && monitorsChannel(chats, id)
 }
 
-func writeSnapshot(ctx context.Context, w io.Writer, tx *sql.Tx, chat, dest int64, meta string) error {
+func writeSnapshot(ctx context.Context, w io.Writer, tx *sql.Tx, chat, dest int64, meta string, classifierEnabled bool) error {
 	const header = `{"source":"reactor","version":1,"chatId":%d,"generatedAt":%q}` + "\n%s\n"
 	if _, err := fmt.Fprintf(w, header, channelMark-chat, time.Now().UTC().Format(time.RFC3339), meta); err != nil {
 		return err
 	}
-	posts, err := writeRecords(ctx, w, tx, snapshotPosts, chat, dest, channelMark)
+	posts, err := writeRecords(ctx, w, tx, snapshotPosts,
+		chat, dest, channelMark, classifierEnabled, db.ClassifierLiveSinceKey)
 	if err != nil {
 		return errors.Errorf("posts: %w", err)
 	}
@@ -175,7 +176,18 @@ FROM (SELECT 1) LEFT JOIN (SELECT * FROM threshold_history WHERE chatId=?1 ORDER
 // Held posts can reference any album member. All other source keys are canonical.
 // Select one delivery and one channel post per key, preferring the primary channel.
 const snapshotPosts = `
-WITH held AS (
+WITH candidates AS (
+ SELECT DISTINCT CASE WHEN m.groupedId!=0 THEN
+   (SELECT min(id) FROM messages WHERE chatId=?1 AND groupedId=m.groupedId) ELSE m.id END AS messageId
+ FROM rating_queue q JOIN live_messages m ON m.chatId=q.chatId AND m.id=q.messageId
+ JOIN history_head h ON h.chatId=m.chatId
+ WHERE q.chatId=?1 AND NOT m.forwarded AND unixepoch(m.sentDate)>=h.reviewBefore
+ AND (m.groupedId=0 OR NOT EXISTS (
+   SELECT 1 FROM messages a WHERE a.chatId=?1 AND a.groupedId=m.groupedId AND a.forwarded))
+ AND (NOT ?4 OR unixepoch(m.sentDate)>=(SELECT CAST(value AS INTEGER) FROM backfill_meta WHERE key=?5))
+ AND NOT EXISTS (SELECT 1 FROM pending_deliveries d WHERE d.chatId=?1 AND d.groupedId=m.groupedId
+   AND d.singleId=CASE WHEN m.groupedId!=0 THEN 0 ELSE m.id END)
+), held AS (
  SELECT coalesce((SELECT min(id) FROM messages WHERE chatId=?1 AND groupedId=m.groupedId AND groupedId!=0), h.messageId) AS messageId,
         max(h.rating) AS rating
  FROM held_posts h LEFT JOIN messages m ON m.chatId=?1 AND m.id=h.messageId
@@ -192,6 +204,10 @@ SELECT json_object(
  'status',CASE WHEN f.messageId IS NOT NULL THEN 'forwarded' WHEN h.messageId IS NOT NULL THEN 'held' ELSE 'evaluated' END,
  'score',coalesce(f.score,r.lastScore,h.rating,0),'peakScore',coalesce(r.peakScore,f.score,h.rating,0),
  'threshold',coalesce(f.threshold,r.lastThreshold),
+ 'decisionRepliesBonus',CASE WHEN f.messageId IS NOT NULL THEN s.decisionRepliesBonus END,
+ 'lastScore',r.lastScore,'evaluatedAt',strftime('%Y-%m-%dT%H:%M:%SZ',r.evaluatedAt,'unixepoch'),
+ 'canStillForward',json(CASE WHEN f.messageId IS NULL AND h.messageId IS NULL
+   AND i.messageId IN (SELECT messageId FROM candidates) THEN 'true' ELSE 'false' END),
  'closerId',CASE WHEN f.messageId IS NOT NULL THEN s.closerId END,'scoutIds',json(s.scoutIds),
  'reactionsPos',coalesce(r.reactionsPos,0),'reactionsNeg',coalesce(r.reactionsNeg,0),
  'critiqueNeg',coalesce(r.critiqueNeg,0),'sympathyNeg',coalesce(r.sympathyNeg,0),'paidStars',coalesce(r.paidStars,0),

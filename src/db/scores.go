@@ -425,13 +425,15 @@ func scanContextScores(rows *sql.Rows) (map[int]map[string]EmojiScoreEntry, erro
 	return out, rows.Err()
 }
 
+const ClassifierLiveSinceKey = "classifier:v1:live_since"
+
 func EnsureClassifierLiveSince(database *sql.DB, now time.Time) (int64, error) {
-	const key = "classifier:v1:live_since"
-	if _, err := database.Exec(`INSERT OR IGNORE INTO backfill_meta(key,value) VALUES(?,?)`, key, now.Unix()); err != nil {
+	const insert = `INSERT OR IGNORE INTO backfill_meta(key,value) VALUES(?,?)`
+	if _, err := database.Exec(insert, ClassifierLiveSinceKey, now.Unix()); err != nil {
 		return 0, errors.Errorf("setting classifier live timestamp: %w", err)
 	}
 	var since int64
-	if err := database.QueryRow(`SELECT value FROM backfill_meta WHERE key=?`, key).Scan(&since); err != nil {
+	if err := database.QueryRow(`SELECT value FROM backfill_meta WHERE key=?`, ClassifierLiveSinceKey).Scan(&since); err != nil {
 		return 0, errors.Errorf("reading classifier live timestamp: %w", err)
 	}
 	return since, nil

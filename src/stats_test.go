@@ -69,8 +69,8 @@ func snapshotReader(t *testing.T) *sql.DB {
  (42,1,987654321012345678,'2024-03-10 12:00:00+00:00',1,2,''),
  (42,2,987654321012345678,'2024-03-10 12:00:01+00:00',1,2,'');
  INSERT INTO held_posts VALUES(42,2,44),(42,3,14);
- INSERT INTO post_support(chatId,groupedId,singleId,scoutIds,closerId,decidedAt,thresholdReachedAt) VALUES
- (42,987654321012345678,0,'[7,8]',8,19,17),(42,0,3,'null',NULL,19,18);
+ INSERT INTO post_support(chatId,groupedId,singleId,scoutIds,closerId,decidedAt,thresholdReachedAt,decisionRepliesBonus) VALUES
+ (42,987654321012345678,0,'[7,8]',8,19,17,5),(42,0,3,'null',NULL,19,18,NULL);
  INSERT INTO forwards VALUES
  (42,1,987654321012345678,'channel:55',55,1,10,'photo',44,25,0),
  (42,1,987654321012345678,'channel:99',99,512,20,'photo',44,26,1);
@@ -160,6 +160,7 @@ func checkSnapshotPosts(t *testing.T, records []map[string]any, check func(int, 
 	t.Helper()
 	check(2, `
 	{"type":"post", "messageId":1, "groupedId":"987654321012345678", "category":"photo",
+	"decisionRepliesBonus":5,"lastScore":44,"evaluatedAt":"1970-01-01T00:00:30Z","canStillForward":false,
 	"status":"forwarded", "score":44, "peakScore":49, "threshold":26, "closerId":8, "scoutIds":[7,8], "reactionsPos":53,
 	"reactionsNeg":-9, "critiqueNeg":-6, "sympathyNeg":-3, "paidStars":4,
 	"positiveReplies":1, "negativeReplies":1, "repliesPos":8, "repliesNeg":-8, "repliesBonus":0, "stopWordPenalty":0,
@@ -169,6 +170,7 @@ func checkSnapshotPosts(t *testing.T, records []map[string]any, check func(int, 
 	"channelViews":412, "channelForwards":3, "channelPostedAt":"1970-01-01T00:00:21Z"}`)
 	check(3, `
 	{"type":"post", "messageId":3, "groupedId":null, "category":"text", "status":"held",
+	"decisionRepliesBonus":null,"lastScore":null,"evaluatedAt":null,"canStillForward":false,
 	"score":14, "peakScore":14, "threshold":null, "closerId":null, "scoutIds":null, "reactionsPos":0, "reactionsNeg":0,
 	"critiqueNeg":0, "sympathyNeg":0, "paidStars":0, "negativeReplies":0, "repliesPos":0, "repliesNeg":0,
 	"positiveReplies":0, "repliesBonus":0, "stopWordPenalty":0, "thresholdReachedAt":null, "forwardedAt":null,
@@ -182,14 +184,19 @@ func checkSnapshotPosts(t *testing.T, records []map[string]any, check func(int, 
 
 func checkVoterDays(check func(int, string)) {
 	check(7, `{"type":"voter_day","day":"2024-03-10","userId":8,"posReactions":1,"critiqueReactions":1,
+ "positiveEmojis":{"😭️":1},"critiqueEmojis":{"custom:20":1},
  "sympathyReactions":1,"paidStars":0,"posReplies":0,"negReplies":0,"posScore":7,"negScore":-6}`)
 	check(8, `{"type":"voter_day","day":"2024-03-10","userId":9,"posReactions":1,"critiqueReactions":0,
+ "positiveEmojis":{"custom:21":1},"critiqueEmojis":{},
  "sympathyReactions":0,"paidStars":0,"posReplies":0,"negReplies":0,"posScore":9,"negScore":0}`)
 	check(9, `{"type":"voter_day","day":"2024-03-11","userId":5,"posReactions":0,"critiqueReactions":0,
+ "positiveEmojis":{},"critiqueEmojis":{},
  "sympathyReactions":0,"paidStars":0,"posReplies":0,"negReplies":1,"posScore":0,"negScore":-4}`)
 	check(10, `{"type":"voter_day","day":"2024-03-11","userId":8,"posReactions":1,"critiqueReactions":1,
+ "positiveEmojis":{},"critiqueEmojis":{"❌":1},
  "sympathyReactions":0,"paidStars":4,"posReplies":1,"negReplies":1,"posScore":24,"negScore":-16}`)
 	check(11, `{"type":"voter_day","day":"2024-03-11","userId":9,"posReactions":0,"critiqueReactions":0,
+ "positiveEmojis":{},"critiqueEmojis":{},
  "sympathyReactions":1,"paidStars":0,"posReplies":0,"negReplies":0,"posScore":0,"negScore":0}`)
 }
 
@@ -200,6 +207,42 @@ func checkGeneratedAt(t *testing.T, header map[string]any) {
 		t.Fatal(header)
 	}
 	delete(header, "generatedAt")
+}
+
+func TestSnapshotForwardEligibility(t *testing.T) {
+	writer, err := db.SetupDBAt(filepath.Join(t.TempDir(), "stats.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Close() }()
+	_, err = writer.Exec(`
+ INSERT INTO chats(id,accessHash) VALUES (42,0);
+ INSERT INTO history_head VALUES (42,8,0,2);
+ INSERT INTO backfill_meta VALUES (?,3);
+ INSERT INTO messages(chatId,id,groupedId,sentDate,withPhoto,userId,body)
+ SELECT 42,value,CASE WHEN value IN (7,8) THEN 123 WHEN value IN (9,10) THEN 124 ELSE 0 END,datetime(value,'unixepoch'),0,2,''
+ FROM json_each('[1,2,3,4,5,6,7,8,9,10]');
+ UPDATE messages SET forwarded=1 WHERE id=10;
+ INSERT INTO message_ratings(chatId,messageId,category,peakScore,lastScore,lastThreshold,evaluatedAt)
+ SELECT 42,id,'text',21,20,20,30 FROM messages WHERE id NOT IN (8,10);
+ INSERT INTO rating_queue(chatId,messageId) SELECT 42,id FROM messages WHERE id NOT IN (4,7);
+ INSERT INTO held_posts VALUES(42,5,21);
+ INSERT INTO pending_deliveries(chatId,groupedId,singleId,destination,messageId,noQuote) VALUES(42,0,6,'self',6,1);`, db.ClassifierLiveSinceKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{ChatsToMonitor: []tg.InputPeerChannel{{ChannelID: 42}}}
+	opts.Env.StatsKey = "key"
+	for _, key := range []string{"", "enabled"} {
+		opts.Env.Classifier.APIKey = key
+		records := requestSnapshot(t, statsHandler(writer, opts, zap.NewNop().Sugar()), "", "Bearer key", 200)
+		for index, id := range []int{1, 2, 3, 4, 5, 6, 7, 9} {
+			want := id == 3 || id == 7 || (id == 2 && key == "")
+			if got := records[index+2]["canStillForward"]; got != want {
+				t.Errorf("post %d, classifier %t: canStillForward=%v, want %t", id, key != "", got, want)
+			}
+		}
+	}
 }
 
 func TestStatsSnapshot(t *testing.T) {

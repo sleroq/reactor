@@ -16,7 +16,7 @@ func SetupDeliveries(db *sql.DB) error {
 		);
 		create table if not exists post_support (
  chatId integer not null, groupedId integer not null, singleId integer not null,
- scoutIds text not null, closerId integer, decidedAt integer, thresholdReachedAt integer,
+ scoutIds text not null, closerId integer, decidedAt integer, thresholdReachedAt integer, decisionRepliesBonus integer,
  primary key(chatId, groupedId, singleId)
  );
  create index if not exists messages_album on messages(chatId, groupedId, id);
@@ -39,6 +39,7 @@ func SetupDeliveries(db *sql.DB) error {
 		{"pending_deliveries", "score", "integer"},
 		{"pending_deliveries", "threshold", "integer"},
 		{"post_support", "thresholdReachedAt", "integer"},
+		{"post_support", "decisionRepliesBonus", "integer"},
 	} {
 		var exists bool
 		const hasColumn = `select exists(select 1 from pragma_table_info(?) where name = ?)`

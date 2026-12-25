@@ -19,8 +19,10 @@ type Support struct {
 func saveSupport(tx *sql.Tx, r Rating, publishing bool) error {
 	s := r.Support
 	var decidedAt *int64
+	var decisionRepliesBonus *int
 	if publishing {
 		decidedAt = &r.EvaluatedAt
+		decisionRepliesBonus = &r.RepliesBonus
 	} else {
 		s.ThresholdReachedAt = 0
 	}
@@ -38,13 +40,13 @@ func saveSupport(tx *sql.Tx, r Rating, publishing bool) error {
 		return err
 	}
 	msg := Message{ChatID: r.ChatID, GroupedID: r.GroupedID, ID: r.MessageID}
-	_, err = tx.Exec(`INSERT INTO post_support(chatId,groupedId,singleId,scoutIds,closerId,decidedAt,thresholdReachedAt)
- VALUES(?,?,?,json(?),nullif(?,0),?,nullif(?,0))
+	_, err = tx.Exec(`INSERT INTO post_support(chatId,groupedId,singleId,scoutIds,closerId,decidedAt,thresholdReachedAt,decisionRepliesBonus)
+ VALUES(?,?,?,json(?),nullif(?,0),?,nullif(?,0),?)
  ON CONFLICT(chatId,groupedId,singleId) DO UPDATE SET
  scoutIds=excluded.scoutIds, closerId=excluded.closerId, decidedAt=excluded.decidedAt,
- thresholdReachedAt=excluded.thresholdReachedAt
+ thresholdReachedAt=excluded.thresholdReachedAt, decisionRepliesBonus=excluded.decisionRepliesBonus
  WHERE post_support.decidedAt IS NULL AND post_support.thresholdReachedAt IS NULL`,
-		msg.ChatID, msg.GroupedID, singleID(msg), string(scouts), s.CloserID, decidedAt, s.ThresholdReachedAt)
+		msg.ChatID, msg.GroupedID, singleID(msg), string(scouts), s.CloserID, decidedAt, s.ThresholdReachedAt, decisionRepliesBonus)
 	return err
 }
 

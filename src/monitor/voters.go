@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"maps"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/go-faster/errors"
@@ -13,16 +14,18 @@ import (
 )
 
 type VoterDay struct {
-	Day               string `json:"day"`
-	UserID            int64  `json:"userId"`
-	PosReactions      int    `json:"posReactions"`
-	CritiqueReactions int    `json:"critiqueReactions"`
-	SympathyReactions int    `json:"sympathyReactions"`
-	PaidStars         int    `json:"paidStars"`
-	PosReplies        int    `json:"posReplies"`
-	NegReplies        int    `json:"negReplies"`
-	PosScore          int    `json:"posScore"`
-	NegScore          int    `json:"negScore"`
+	Day               string         `json:"day"`
+	UserID            int64          `json:"userId"`
+	PosReactions      int            `json:"posReactions"`
+	CritiqueReactions int            `json:"critiqueReactions"`
+	SympathyReactions int            `json:"sympathyReactions"`
+	PaidStars         int            `json:"paidStars"`
+	PosReplies        int            `json:"posReplies"`
+	NegReplies        int            `json:"negReplies"`
+	PosScore          int            `json:"posScore"`
+	NegScore          int            `json:"negScore"`
+	PositiveEmojis    map[string]int `json:"positiveEmojis"`
+	CritiqueEmojis    map[string]int `json:"critiqueEmojis"`
 }
 
 var moscow = time.FixedZone("MSK", 3*3600)
@@ -37,9 +40,20 @@ type voterDays map[voterKey]*VoterDay
 func (days voterDays) at(sent time.Time, userID int64) *VoterDay {
 	key := voterKey{sent.In(moscow).Format(time.DateOnly), userID}
 	if days[key] == nil {
-		days[key] = &VoterDay{Day: key.day, UserID: userID}
+		days[key] = &VoterDay{
+			Day: key.day, UserID: userID,
+			PositiveEmojis: make(map[string]int),
+			CritiqueEmojis: make(map[string]int),
+		}
 	}
 	return days[key]
+}
+
+func voterEmoji(r db.Reaction) string {
+	if r.DocumentID != 0 {
+		return "custom:" + strconv.FormatInt(r.DocumentID, 10)
+	}
+	return r.Emoticon
 }
 
 func (days voterDays) reaction(r db.Reaction, points int) {
@@ -50,11 +64,15 @@ func (days voterDays) reaction(r db.Reaction, points int) {
 	switch {
 	case points <= critiqueMax:
 		day.CritiqueReactions++
+		day.CritiqueEmojis[voterEmoji(r)]++
 		day.NegScore += points
 	case points <= sympathyMax:
 		day.SympathyReactions++
 	default:
 		day.PosReactions++
+		if !isPaid(r) {
+			day.PositiveEmojis[voterEmoji(r)]++
+		}
 		day.PaidStars += r.PaidStars
 		day.PosScore += points
 	}
