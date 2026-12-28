@@ -14,7 +14,7 @@ func TestThresholdReachedAt(t *testing.T) {
 	}
 	a, b, c := vote(2, 20, "👍"), vote(3, 30, "👍"), vote(4, 50, "👍")
 	reply := db.Message{ID: 8, UserID: 2, Body: "good", SentDate: time.Unix(25, 0)}
-	scores := scoreContext{replyScores: map[int]int{8: 8}}
+	scores := scoreContext{replyScores: map[int]db.ReplyScoreEntry{8: {Score: 12}}}
 	for _, tc := range []struct {
 		name      string
 		votes     []db.Reaction
@@ -26,7 +26,7 @@ func TestThresholdReachedAt(t *testing.T) {
 		{"one per voter", []db.Reaction{a, vote(2, 25, "👍"), b}, nil, 8, 30},
 		{"same second cancels", []db.Reaction{a, b, vote(5, 30, "👎"), c}, nil, 8, 50},
 		{"reply crosses first", []db.Reaction{a, b}, []db.Message{reply}, 8, 0},
-		{"reply capped", []db.Reaction{a, b}, []db.Message{reply}, 10, 30},
+		{"reply capped", []db.Reaction{a, b}, []db.Message{reply}, 14, 30},
 		{"mixed second reply sufficient", []db.Reaction{a, vote(3, 25, "👍")}, []db.Message{reply}, 8, 0},
 		{"author penalty", []db.Reaction{a, b, c}, []db.Message{{UserID: 1, Body: "мяу", SentDate: reply.SentDate}}, 8, 50},
 		{"before post", []db.Reaction{vote(5, 9, "👍"), a, b}, nil, 8, 0},

@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/tg"
+	"github.com/sleroq/reactor/src/classifier"
 	"github.com/sleroq/reactor/src/db"
 	"github.com/sleroq/reactor/src/helpers"
 	"go.uber.org/zap"
@@ -133,12 +134,9 @@ func (m Monitor) syncReactions(ctx context.Context, update tg.MessageReactions, 
 }
 
 func (m Monitor) reactionSnapshot(ctx context.Context, update tg.MessageReactions, msg db.Message, accessHash int64) ([]db.Reaction, error) {
-	// Paid counts measure Stars, not the number of peers returned by the list RPC.
-	totalReactions, stars := 0, 0
+	totalReactions := 0
 	for _, result := range update.Results {
-		if _, paid := result.Reaction.(*tg.ReactionPaid); paid {
-			stars += result.Count
-		} else {
+		if _, paid := result.Reaction.(*tg.ReactionPaid); !paid {
 			totalReactions += result.Count
 		}
 	}
@@ -156,52 +154,7 @@ func (m Monitor) reactionSnapshot(ctx context.Context, update tg.MessageReaction
 		}
 		peers = list.Reactions
 	}
-	paid, err := paidReactions(update.TopReactors, stars, msg)
-	if err != nil {
-		return nil, err
-	}
-	if len(paid) > 0 {
-		peers = slices.DeleteFunc(slices.Clone(peers), func(peer tg.MessagePeerReaction) bool {
-			_, ok := peer.Reaction.(*tg.ReactionPaid)
-			return ok
-		})
-	}
-	reactions, err := m.asReactions(ctx, peers, msg)
-	if err != nil {
-		return nil, err
-	}
-	return append(paid, reactions...), nil
-}
-
-func paidReactions(top []tg.MessageReactor, stars int, msg db.Message) ([]db.Reaction, error) {
-	var paid []db.Reaction
-	add := func(id int64, count int) {
-		// The leaderboard has no reaction timestamps. Use a stable date across syncs.
-		reaction := db.Reaction{
-			ChatID: msg.ChatID, MessageID: msg.ID, SentDate: msg.SentDate,
-			UserID: id, Emoticon: helpers.PaidReactionEmoticon, PaidStars: count,
-		}
-		paid = append(paid, reaction)
-	}
-	for i, r := range top {
-		if r.Count <= 0 {
-			continue
-		}
-		id := -1_000_000_000_001 - int64(i)
-		if r.PeerID != nil {
-			var err error
-			id, err = db.SignedPeerID(r.PeerID)
-			if err != nil {
-				return nil, errors.Errorf("identifying paid reactor: %w", err)
-			}
-		}
-		add(id, r.Count)
-		stars -= r.Count
-	}
-	if stars > 0 {
-		add(-1_000_000_000_999, stars)
-	}
-	return paid, nil
+	return m.asReactions(ctx, peers, msg)
 }
 
 func (m Monitor) asReactions(ctx context.Context, tgReactions []tg.MessagePeerReaction, msg db.Message) ([]db.Reaction, error) {
@@ -253,32 +206,43 @@ func (m Monitor) rateWithTrace(ctx context.Context, reactions []db.Reaction, msg
 	return result, nil
 }
 
+const combinedVoteCap = 14
+
+// An explicit reaction wins disagreements. Neutral reactions leave the reply intact.
+func replyDelta(previous, points int) int {
+	switch {
+	case previous > 1 && points > 0:
+		target := min(combinedVoteCap, max(previous, points)+2)
+		return max(0, target-previous)
+	case previous < -1 && points < 0:
+		target := max(-combinedVoteCap, min(previous, points)-2)
+		return min(0, target-previous)
+	case absInt(previous) <= 1:
+		return points
+	default:
+		return 0
+	}
+}
+
 func rateMessageBreakdown(reactions []db.Reaction, replies []db.Message, msg db.Message, cutoff time.Time, scores scoreContext) RatingBreakdown {
 	var result RatingBreakdown
 	usersReactions := countReactions(reactions, cutoff, scores, &result)
 	replyScoresByUser, stopWordCount := strongestReplies(replies, msg, cutoff, scores)
 	for userID, pts := range replyScoresByUser {
-		if pts > 0 {
+		previous := usersReactions[userID]
+		delta := replyDelta(previous, pts)
+		switch {
+		case delta > 0:
 			result.PositiveReplies++
-		} else {
+			result.RepliesPos += delta
+		case delta < 0:
 			result.NegativeReplies++
+			result.RepliesNeg += delta
+		default:
+			continue
 		}
-		delta := pts
-		previous, reacted := usersReactions[userID]
-		if reacted {
-			var target int
-			if pts > 0 {
-				// A positive reply must not downgrade a paid reaction to the free cap.
-				target = max(previous, min(10, max(previous, pts)+2))
-			} else {
-				target = max(-10, min(previous-2, pts-2))
-			}
-			delta = target - previous
-		}
-		result.RepliesPos += max(0, delta)
-		result.RepliesNeg += min(0, delta)
 		if scores.trace != nil {
-			scores.trace.addReply(userID, delta, previous, reacted)
+			scores.trace.addReply(userID, delta, previous)
 		}
 	}
 
@@ -293,13 +257,12 @@ func rateMessageBreakdown(reactions []db.Reaction, replies []db.Message, msg db.
 }
 
 func countReactions(reactions []db.Reaction, cutoff time.Time, scores scoreContext, result *RatingBreakdown) map[int64]int {
-	addReaction := func(reaction db.Reaction, points int) {
-		if scores.observe != nil && !isPaid(reaction) {
-			scores.observe(reaction, points)
+	addReaction := func(r db.Reaction, points int) {
+		if scores.observe != nil {
+			scores.observe(r, points)
 		}
 		result.ReactionsPos += max(0, points)
 		result.ReactionsNeg += min(0, points)
-		result.PaidStars += reaction.PaidStars
 		switch {
 		case points <= critiqueMax:
 			result.CritiqueNeg += points
@@ -317,22 +280,19 @@ const (
 
 func scoreReactions(reactions []db.Reaction, cutoff time.Time, scores scoreContext, vote func(db.Reaction, int)) map[int64]int {
 	usersReactions := make(map[int64]int)
-	// Count at most one reaction per user, preferring Stars regardless of row order.
-	for _, paid := range []bool{true, false} {
-		for _, reaction := range reactions {
-			if isPaid(reaction) != paid || (!cutoff.IsZero() && reaction.SentDate.After(cutoff)) {
-				continue
-			}
-			if _, ok := usersReactions[reaction.UserID]; ok {
-				continue
-			}
-			entry := reactionPoints(reaction, scores)
-			if scores.trace != nil {
-				scores.trace.addReaction(reaction, entry)
-			}
-			usersReactions[reaction.UserID] = entry.Score
-			vote(reaction, entry.Score)
+	for _, reaction := range reactions {
+		if scores.ignoredUsers[reaction.UserID] || (!cutoff.IsZero() && reaction.SentDate.After(cutoff)) {
+			continue
 		}
+		if _, ok := usersReactions[reaction.UserID]; ok {
+			continue
+		}
+		entry := reactionPoints(reaction, scores)
+		if scores.trace != nil {
+			scores.trace.addReaction(reaction, entry)
+		}
+		usersReactions[reaction.UserID] = entry.Score
+		vote(reaction, entry.Score)
 	}
 
 	return usersReactions
@@ -342,23 +302,23 @@ func strongestReplies(replies []db.Message, msg db.Message, cutoff time.Time, sc
 	stopWordCount := countStopWords(msg.Body)
 	replyScoresByUser := make(map[int64]int)
 	for _, reply := range replies {
-		if !cutoff.IsZero() && reply.SentDate.After(cutoff) {
+		if scores.ignoredUsers[reply.UserID] || (!cutoff.IsZero() && reply.SentDate.After(cutoff)) {
 			continue
 		}
 		if reply.UserID == msg.UserID {
 			stopWordCount += countStopWords(reply.Body)
 		}
-		pts, source := resolveReplyPoints(reply, msg, scores)
+		pts, source, reason := resolveReplyPoints(reply, msg, scores)
 		if pts == 0 {
 			if scores.trace != nil {
 				scores.trace.ignore(reply, msg)
 			}
 			continue
 		}
-		if prev, ok := replyScoresByUser[reply.UserID]; !ok || absInt(pts) >= absInt(prev) {
+		if absInt(pts) >= absInt(replyScoresByUser[reply.UserID]) {
 			replyScoresByUser[reply.UserID] = pts
 			if scores.trace != nil {
-				scores.trace.selectReply(reply, pts, source)
+				scores.trace.selectReply(reply, pts, source, reason, scores.replyScores[reply.ID].Model)
 			}
 		}
 	}
@@ -366,22 +326,29 @@ func strongestReplies(replies []db.Message, msg db.Message, cutoff time.Time, sc
 	return replyScoresByUser, stopWordCount
 }
 
-func resolveReplyPoints(reply, parent db.Message, scores scoreContext) (int, string) {
-	if !isClassifiableReply(reply, parent) {
-		return 0, ""
+func resolveReplyPoints(reply, parent db.Message, scores scoreContext) (int, string, string) {
+	if scores.ignoredUsers[reply.UserID] || !isClassifiableReply(reply, parent) {
+		return 0, "", ""
 	}
-	if cached, ok := scores.replyScores[reply.ID]; ok {
-		return cached, "model"
+	if entry, ok := scores.replyScores[reply.ID]; ok {
+		points := entry.Score
+		if entry.PromptVersion >= classifier.CurrentReplyPromptVersion && entry.Label != "" {
+			points = classifier.ScoreReplyVerdict(entry.Label, entry.Confidence)
+		} else if points == -4 {
+			// Retire the legacy mild penalty even before reclassification.
+			points = 0
+		}
+		return points, "model", entry.Reason
 	}
 	if phrase := helpers.NormalizeShortPhrase(reply.Body); phrase != "" {
 		if fallback, ok := scores.phraseFallbacks[phrase]; ok {
-			return fallback, "phrase"
+			return fallback, "phrase", ""
 		}
 	}
 	if helpers.IsPositiveReply(reply.Body) {
-		return 8, "regex"
+		return 8, "regex", ""
 	}
-	return 0, ""
+	return 0, "", ""
 }
 
 func absInt(v int) int {
@@ -391,14 +358,7 @@ func absInt(v int) int {
 	return v
 }
 
-func isPaid(r db.Reaction) bool {
-	return r.PaidStars > 0 || r.Emoticon == helpers.PaidReactionEmoticon
-}
-
 func reactionPoints(r db.Reaction, scores scoreContext) db.EmojiScoreEntry {
-	if isPaid(r) {
-		return db.EmojiScoreEntry{Score: helpers.PaidReactionPoints(r.PaidStars), Source: "paid"}
-	}
 	if r.DocumentID != 0 {
 		if entry, ok := scores.customScores[r.DocumentID]; ok {
 			entry.Source = "custom " + entry.Source
@@ -494,7 +454,7 @@ func (m Monitor) loadRatingInputsBetween(chatID int64, startWindow, endWindow ti
 	if err != nil {
 		return ratingInputs{}, err
 	}
-	scores.replyScores, err = db.GetReplyScoresForMessagesBetween(m.db, chatID, startWindow, endWindow)
+	scores.replyScores, err = db.GetReplyEntriesForMessagesBetween(m.db, chatID, startWindow, endWindow)
 	if err != nil {
 		return ratingInputs{}, errors.Errorf("loading cached scores for mature messages: %w", err)
 	}

@@ -22,9 +22,9 @@ func TestRatingBreakdownMigration(t *testing.T) {
 			t.Fatal(err)
 		}
 		var b RatingBreakdown
-		err = database.QueryRow(`SELECT negativeReplies,repliesPos,repliesNeg,critiqueNeg,sympathyNeg,paidStars
+		err = database.QueryRow(`SELECT negativeReplies,repliesPos,repliesNeg,critiqueNeg,sympathyNeg
  FROM message_ratings WHERE chatId=10 AND messageId=1 AND peakScore=42 AND lastThreshold=31`).Scan(
-			&b.NegativeReplies, &b.RepliesPos, &b.RepliesNeg, &b.CritiqueNeg, &b.SympathyNeg, &b.PaidStars)
+			&b.NegativeReplies, &b.RepliesPos, &b.RepliesNeg, &b.CritiqueNeg, &b.SympathyNeg)
 		if err != nil || b != want {
 			t.Fatalf("migration %d: %+v %v, want %+v", i, b, err, want)
 		}
@@ -32,7 +32,7 @@ func TestRatingBreakdownMigration(t *testing.T) {
 		if i == 0 {
 			want = RatingBreakdown{
 				NegativeReplies: 1, RepliesPos: 8, RepliesNeg: -8,
-				CritiqueNeg: -6, SympathyNeg: -2, PaidStars: 4,
+				CritiqueNeg: -6, SympathyNeg: -2,
 			}
 			rating := Rating{ChatID: 10, MessageID: 1, Category: "text", Threshold: new(31), RatingBreakdown: want}
 			rating.Score, rating.ReactionsPos, rating.ReactionsNeg, rating.PositiveReplies = 8, 16, -8, 1

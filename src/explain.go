@@ -10,9 +10,14 @@ import (
 	"github.com/sleroq/reactor/src/monitor"
 )
 
+func formatRating(score, threshold int) styling.StyledTextOption {
+	// Forwarding requires a score strictly above the threshold.
+	return styling.Bold(fmt.Sprintf("%d / %d", score, threshold+1))
+}
+
 func formatExplanation(x monitor.RatingExplanation, username string) []styling.StyledTextOption {
 	text := []styling.StyledTextOption{
-		styling.Bold(fmt.Sprintf("%d / %d", x.Score, x.Threshold)), styling.Plain(" - " + x.Category),
+		formatRating(x.Score, x.Threshold), styling.Plain(" - " + x.Category),
 	}
 	text = append(text, formatReactions(x.Reactions)...)
 	text = append(text, formatReplies(x, username)...)
@@ -44,13 +49,13 @@ func formatReactions(groups []monitor.ReactionExplanation) []styling.StyledTextO
 	text := section("Reactions", total)
 	const limit = 4
 	shown := 0
-	// Keep Stars and reasons visible ahead of routine reactions.
+	// Keep reasons visible ahead of routine reactions.
 	for _, detailed := range []bool{true, false} {
 		for _, g := range groups {
 			if shown == limit {
 				break
 			}
-			if detailed != (g.PaidStars > 0 || g.Reason != "") {
+			if detailed != (g.Reason != "") {
 				continue
 			}
 			text = append(text, formatReaction(g)...)
@@ -64,16 +69,10 @@ func formatReactions(groups []monitor.ReactionExplanation) []styling.StyledTextO
 }
 
 func formatReaction(g monitor.ReactionExplanation) []styling.StyledTextOption {
-	count := g.Count
-	if g.PaidStars > 0 {
-		count = g.PaidStars
-	}
 	text := []styling.StyledTextOption{
-		styling.Plain(fmt.Sprintf("\n- %s×%d ", cmp.Or(g.Emoji, "?"), count)), styling.Code(formatDelta(g.Total)),
+		styling.Plain(fmt.Sprintf("\n- %s×%d ", cmp.Or(g.Emoji, "?"), g.Count)), styling.Code(formatDelta(g.Total)),
 	}
 	switch {
-	case g.PaidStars > 0:
-		return append(text, styling.Plain(" — "), styling.Italic("paid"))
 	case g.Reason != "":
 		if reason := cleanReason(g.Reason); reason != "" {
 			return append(text, styling.Plain(" — "), styling.Italic(reason))
@@ -153,6 +152,9 @@ func formatReply(r monitor.ReplyExplanation, chatPath string) []styling.StyledTe
 	}
 	if len(notes) > 0 {
 		text = append(text, styling.Italic(" ("+strings.Join(notes, ", ")+")"))
+	}
+	if reason := cleanReason(r.Reason); reason != "" {
+		text = append(text, styling.Plain(" — "), styling.Italic(reason))
 	}
 	return text
 }

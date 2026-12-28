@@ -15,12 +15,25 @@ const (
 )
 
 type ReplyScore struct {
-	ChatID    int64
-	MessageID int
-	ParentID  int
-	Score     int
-	Model     string
-	Phrase    string
+	ChatID        int64
+	MessageID     int
+	ParentID      int
+	Score         int
+	Model         string
+	Phrase        string
+	Label         string
+	Confidence    string
+	Reason        string
+	PromptVersion int
+}
+
+type ReplyScoreEntry struct {
+	Score         int
+	Label         string
+	Confidence    string
+	Reason        string
+	Model         string
+	PromptVersion int
 }
 
 type ReplyPair struct {
@@ -33,8 +46,7 @@ type ReplyPair struct {
 	ParentFwd   bool
 }
 
-func setupScores(db *sql.DB) error {
-	_, err := db.Exec(`
+const scoreSchema = `
 CREATE INDEX IF NOT EXISTS messages_chat_reply_id ON messages(chatId, id DESC) WHERE replyTo > 0;
 CREATE TABLE IF NOT EXISTS reply_scores (
 	chatId INTEGER NOT NULL,
@@ -43,6 +55,10 @@ CREATE TABLE IF NOT EXISTS reply_scores (
 	score INTEGER NOT NULL,
 	model TEXT NOT NULL,
 	scoredAt INTEGER NOT NULL,
+	label TEXT NOT NULL DEFAULT '',
+	confidence TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL DEFAULT '',
+	promptVersion INTEGER NOT NULL DEFAULT 1,
 	PRIMARY KEY(chatId, messageId)
 );
 CREATE INDEX IF NOT EXISTS reply_scores_parent ON reply_scores(chatId, parentId);
@@ -78,17 +94,49 @@ CREATE TRIGGER IF NOT EXISTS clear_edited_reaction_context AFTER UPDATE OF body 
 WHEN OLD.body != NEW.body BEGIN
 	DELETE FROM reaction_context_scores WHERE chatId=NEW.chatId AND messageId=NEW.id;
 END;
+CREATE TRIGGER IF NOT EXISTS rerate_edited_message AFTER UPDATE OF body ON messages
+WHEN OLD.body != NEW.body BEGIN
+	DELETE FROM reply_scores WHERE chatId=NEW.chatId AND (messageId=NEW.id OR parentId=NEW.id);
+	INSERT OR REPLACE INTO rating_queue(chatId,messageId,due)
+		SELECT chatId,id,unixepoch() FROM live_messages
+		WHERE chatId=NEW.chatId AND id IN (NEW.id, NEW.replyTo) AND id>0;
+END;
 CREATE TABLE IF NOT EXISTS emoji_scores (
 	emoticon TEXT PRIMARY KEY,
 	score INTEGER NOT NULL,
 	source TEXT NOT NULL,
 	updatedAt INTEGER NOT NULL
-);`)
-	return err
+);`
+
+func setupScores(db *sql.DB) error {
+	if _, err := db.Exec(scoreSchema); err != nil {
+		return err
+	}
+
+	const query = `SELECT EXISTS(SELECT 1 FROM pragma_table_info('reply_scores') WHERE name = ? COLLATE NOCASE)`
+	for _, column := range []struct{ name, definition string }{
+		{"label", "TEXT NOT NULL DEFAULT ''"},
+		{"confidence", "TEXT NOT NULL DEFAULT ''"},
+		{"reason", "TEXT NOT NULL DEFAULT ''"},
+		{"promptVersion", "INTEGER NOT NULL DEFAULT 1"},
+	} {
+		var exists bool
+		if err := db.QueryRow(query, column.name).Scan(&exists); err != nil {
+			return errors.Errorf("checking reply_scores.%s: %w", column.name, err)
+		}
+		if !exists {
+			if _, err := db.Exec(`ALTER TABLE reply_scores ADD COLUMN ` + column.name + " " + column.definition); err != nil {
+				return errors.Errorf("adding reply_scores.%s: %w", column.name, err)
+			}
+		}
+	}
+	return runBackfillOnce(db, "phrase-fallbacks:v2", func(tx *sql.Tx) error {
+		_, err := tx.Exec(`DELETE FROM phrase_fallbacks`)
+		return err
+	})
 }
 
-// SaveReplyScores persists classified replies and updates normalized short-phrase
-// fallback statistics when a reply is scored for the first time.
+// SaveReplyScores counts accepted, non-refused classifications toward phrase fallbacks.
 func SaveReplyScores(database *sql.DB, scores []ReplyScore) error {
 	if len(scores) == 0 {
 		return nil
@@ -101,27 +149,41 @@ func SaveReplyScores(database *sql.DB, scores []ReplyScore) error {
 
 	now := time.Now().Unix()
 	for _, s := range scores {
-		res, err := tx.Exec(`
-			INSERT INTO reply_scores (chatId, messageId, parentId, score, model, scoredAt)
-			VALUES (?, ?, ?, ?, ?, ?)
-			ON CONFLICT(chatId, messageId) DO NOTHING`,
-			s.ChatID, s.MessageID, s.ParentID, s.Score, s.Model, now,
-		)
-		if err != nil {
-			return errors.Errorf("saving reply score: %w", err)
-		}
-		inserted, err := res.RowsAffected()
-		if err != nil {
-			return errors.Errorf("checking inserted reply score: %w", err)
-		}
-		if inserted == 0 || s.Phrase == "" {
-			continue
-		}
-		if err := updatePhraseFallback(tx, s, now); err != nil {
+		if err := saveReplyScore(tx, s, now); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return errors.Errorf("committing reply scores: %w", err)
+	}
+	return nil
+}
+
+func saveReplyScore(tx *sql.Tx, s ReplyScore, now int64) error {
+	if s.PromptVersion == 0 {
+		s.PromptVersion = 1
+	}
+	res, err := tx.Exec(`
+		INSERT INTO reply_scores (chatId, messageId, parentId, score, label, confidence, reason, model, promptVersion, scoredAt)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(chatId, messageId) DO UPDATE SET
+			score=excluded.score, label=excluded.label, confidence=excluded.confidence,
+			reason=excluded.reason, model=excluded.model, promptVersion=excluded.promptVersion,
+			scoredAt=excluded.scoredAt
+		WHERE excluded.promptVersion > reply_scores.promptVersion OR reply_scores.model = 'refused'`,
+		s.ChatID, s.MessageID, s.ParentID, s.Score, s.Label, s.Confidence, s.Reason, s.Model, s.PromptVersion, now,
+	)
+	if err != nil {
+		return errors.Errorf("saving reply score: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return errors.Errorf("checking saved reply score: %w", err)
+	}
+	if affected == 0 || s.Phrase == "" || s.Model == "refused" {
+		return nil
+	}
+	return updatePhraseFallback(tx, s, now)
 }
 
 func updatePhraseFallback(tx *sql.Tx, s ReplyScore, now int64) error {
@@ -157,73 +219,93 @@ func GetReplyScoresForParent(database *sql.DB, chatID int64, parentID int) (map[
 }
 
 func LoadParentReplyScores(database *sql.DB, chatID int64, parentID int, models map[int]string) (map[int]int, error) {
-	rows, err := database.Query(`
-		SELECT messageId, score, model FROM reply_scores
-		WHERE chatId = ? AND parentId = ?`,
-		chatID, parentID,
-	)
+	entries, err := LoadParentReplyEntries(database, chatID, parentID)
 	if err != nil {
-		return nil, errors.Errorf("querying reply scores: %w", err)
+		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-	out := make(map[int]int)
-	for rows.Next() {
-		var id, score int
-		var model string
-		if err := rows.Scan(&id, &score, &model); err != nil {
-			return nil, errors.Errorf("scanning parent reply score: %w", err)
-		}
-		out[id] = score
-		if models != nil {
-			models[id] = model
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, errors.Errorf("iterating parent reply scores: %w", err)
-	}
-	return out, nil
+	return replyScores(entries, models), nil
 }
 
 func GetReplyScoresForMessagesBetween(database *sql.DB, chatID int64, start, end time.Time) (map[int]int, error) {
-	rows, err := database.Query(`
-		SELECT rs.messageId, rs.score
-		FROM reply_scores rs
-		INNER JOIN messages p ON p.chatId = rs.chatId AND p.id = rs.parentId
-		WHERE rs.chatId = ?
-		  AND unixepoch(p.sentDate) >= ?
-		  AND unixepoch(p.sentDate) < ?`,
-		chatID, start.Unix(), end.Unix(),
-	)
+	entries, err := GetReplyEntriesForMessagesBetween(database, chatID, start, end)
 	if err != nil {
-		return nil, errors.Errorf("querying reply scores between dates: %w", err)
+		return nil, err
 	}
-	return scanIntMap(rows)
+	return replyScores(entries, nil), nil
 }
 
 func GetReplyScoresForRange(database *sql.DB, chatID int64, after, last int) (map[int]int, error) {
-	rows, err := database.Query(`
-		SELECT messageId, score FROM reply_scores
-		WHERE chatId = ? AND parentId > ? AND parentId <= ?`,
-		chatID, after, last,
-	)
+	entries, err := GetReplyEntriesForRange(database, chatID, after, last)
 	if err != nil {
-		return nil, errors.Errorf("querying reply scores for range: %w", err)
+		return nil, err
 	}
-	return scanIntMap(rows)
+	return replyScores(entries, nil), nil
 }
 
-func scanIntMap(rows *sql.Rows) (map[int]int, error) {
-	defer func() { _ = rows.Close() }()
-	out := make(map[int]int)
-	for rows.Next() {
-		var id, score int
-		if err := rows.Scan(&id, &score); err != nil {
-			return nil, errors.Errorf("scanning reply score: %w", err)
+func replyScores(entries map[int]ReplyScoreEntry, models map[int]string) map[int]int {
+	scores := make(map[int]int, len(entries))
+	for id, entry := range entries {
+		scores[id] = entry.Score
+		if models != nil {
+			models[id] = entry.Model
 		}
-		out[id] = score
+	}
+	return scores
+}
+
+const selectReplyEntries = `SELECT rs.messageId, rs.score, rs.label, rs.confidence, rs.reason, rs.model, rs.promptVersion
+	FROM reply_scores rs `
+
+func LoadParentReplyEntries(database *sql.DB, chatID int64, parentID int) (map[int]ReplyScoreEntry, error) {
+	rows, err := database.Query(selectReplyEntries+`WHERE rs.chatId=? AND rs.parentId=?`, chatID, parentID)
+	if err != nil {
+		return nil, errors.Errorf("querying parent reply entries: %w", err)
+	}
+	return scanReplyEntries(rows)
+}
+
+func GetReplyEntriesForMessagesBetween(database *sql.DB, chatID int64, start, end time.Time) (map[int]ReplyScoreEntry, error) {
+	rows, err := database.Query(selectReplyEntries+`
+		JOIN messages p ON p.chatId=rs.chatId AND p.id=rs.parentId
+		WHERE rs.chatId=? AND unixepoch(p.sentDate)>=? AND unixepoch(p.sentDate)<?`,
+		chatID, start.Unix(), end.Unix())
+	if err != nil {
+		return nil, errors.Errorf("querying reply entries between dates: %w", err)
+	}
+	return scanReplyEntries(rows)
+}
+
+func GetReplyEntriesForRange(database scoreReader, chatID int64, after, last int) (map[int]ReplyScoreEntry, error) {
+	const query = selectReplyEntries + `WHERE rs.chatId=? AND rs.parentId>? AND rs.parentId<=?`
+	rows, err := database.Query(query, chatID, after, last)
+	if err != nil {
+		return nil, errors.Errorf("querying reply entries for range: %w", err)
+	}
+	return scanReplyEntries(rows)
+}
+
+func GetReplyEntriesForParents(database *sql.DB, chatID int64, parentIDs []int) (map[int]ReplyScoreEntry, error) {
+	const query = selectReplyEntries + `WHERE rs.chatId=? AND rs.parentId IN (SELECT value FROM json_each(?))`
+	rows, err := queryMessageIDs(database, query, chatID, parentIDs)
+	if err != nil {
+		return nil, errors.Errorf("querying reply entries for parents: %w", err)
+	}
+	return scanReplyEntries(rows)
+}
+
+func scanReplyEntries(rows *sql.Rows) (map[int]ReplyScoreEntry, error) {
+	defer func() { _ = rows.Close() }()
+	out := make(map[int]ReplyScoreEntry)
+	for rows.Next() {
+		var id int
+		var entry ReplyScoreEntry
+		if err := rows.Scan(&id, &entry.Score, &entry.Label, &entry.Confidence, &entry.Reason, &entry.Model, &entry.PromptVersion); err != nil {
+			return nil, errors.Errorf("scanning reply entry: %w", err)
+		}
+		out[id] = entry
 	}
 	if err := rows.Err(); err != nil {
-		return nil, errors.Errorf("iterating reply scores: %w", err)
+		return nil, errors.Errorf("iterating reply entries: %w", err)
 	}
 	return out, nil
 }
@@ -407,6 +489,15 @@ func GetReactionContextScoresForRange(database scoreReader, chatID int64, after,
 	return scanContextScores(rows)
 }
 
+func GetReactionContextScoresForParents(database *sql.DB, chatID int64, parentIDs []int) (map[int]map[string]EmojiScoreEntry, error) {
+	const query = selectContextScores + `WHERE s.chatId=? AND s.messageId IN (SELECT value FROM json_each(?))`
+	rows, err := queryMessageIDs(database, query, chatID, parentIDs)
+	if err != nil {
+		return nil, errors.Errorf("querying contextual reaction scores for parents: %w", err)
+	}
+	return scanContextScores(rows)
+}
+
 func scanContextScores(rows *sql.Rows) (map[int]map[string]EmojiScoreEntry, error) {
 	defer func() { _ = rows.Close() }()
 	out := make(map[int]map[string]EmojiScoreEntry)
@@ -442,8 +533,9 @@ func EnsureClassifierLiveSince(database *sql.DB, now time.Time) (int64, error) {
 const eligibleReplies = `
  FROM messages r INDEXED BY messages_chat_reply_id
  CROSS JOIN messages p ON p.chatId = r.chatId AND p.id = r.replyTo
- LEFT JOIN reply_scores rs ON rs.chatId = r.chatId AND rs.messageId = r.id
+ LEFT JOIN reply_scores rs ON rs.chatId = r.chatId AND rs.messageId = r.id AND rs.promptVersion >= ?
  WHERE r.replyTo > 0 AND r.userId != p.userId
+ AND NOT EXISTS (SELECT 1 FROM ignored_users iu WHERE iu.userId = r.userId)
  AND NOT EXISTS (SELECT 1 FROM deleted_messages d WHERE d.chatId=r.chatId AND d.messageId IN (r.id,p.id))
  AND trim(r.body) != '' AND substr(ltrim(r.body), 1, 1) != '/'
 `
@@ -454,15 +546,16 @@ func countReplyBackfillQuery(n int) string {
 		` AND r.chatId IN (` + placeholders + ")"
 }
 
-func CountReplyBackfill(database *sql.DB, chatIDs []int64) (scored, remaining int64, err error) {
+func CountReplyBackfill(database *sql.DB, chatIDs []int64, minPromptVersion int) (scored, remaining int64, err error) {
 	if len(chatIDs) == 0 {
 		return 0, 0, nil
 	}
-	args := make([]any, len(chatIDs))
+	args := make([]any, len(chatIDs)+1)
+	args[0] = max(minPromptVersion, 1)
 	for i, id := range chatIDs {
-		args[i] = id
+		args[i+1] = id
 	}
-	query := countReplyBackfillQuery(len(args))
+	query := countReplyBackfillQuery(len(chatIDs))
 	if err := database.QueryRow(query, args...).Scan(&scored, &remaining); err != nil {
 		return 0, 0, errors.Errorf("counting reply backfill: %w", err)
 	}
@@ -474,11 +567,11 @@ const unscoredRepliesQuery = `SELECT r.chatId, r.id, r.body, p.id, p.body, p.wit
  ORDER BY r.id DESC LIMIT ?`
 
 // UnscoredReplies starts at the newest reply when beforeID is zero.
-func UnscoredReplies(database *sql.DB, chatID int64, limit, beforeID int) ([]ReplyPair, error) {
+func UnscoredReplies(database *sql.DB, chatID int64, limit, beforeID, minPromptVersion int) ([]ReplyPair, error) {
 	if beforeID <= 0 {
 		beforeID = math.MaxInt
 	}
-	rows, err := database.Query(unscoredRepliesQuery, chatID, beforeID, limit)
+	rows, err := database.Query(unscoredRepliesQuery, max(minPromptVersion, 1), chatID, beforeID, limit)
 	if err != nil {
 		return nil, errors.Errorf("querying unscored replies: %w", err)
 	}

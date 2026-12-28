@@ -3,38 +3,47 @@ package classifier
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestScoreReplyVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		label             string
+		high, medium, low int
+	}{
+		{LabelPraiseStrong, 12, 12, 0},
+		{LabelPraise, 6, 6, 0},
+		{LabelEngaged, 0, 0, 0},
+		{LabelNeutral, 0, 0, 0},
+		{LabelReject, -12, 0, 0},
+		{"unknown", 0, 0, 0},
+		{"", 0, 0, 0},
+		{"  PrAiSe_StRoNg\n", 12, 12, 0},
+		{" REJECT ", -12, 0, 0},
+	} {
+		for confidence, want := range map[string]int{
+			ConfidenceHigh: tc.high, ConfidenceMedium: tc.medium, ConfidenceLow: tc.low,
+			"unknown": 0, "": 0,
+		} {
+			for _, input := range []string{confidence, "\t" + strings.ToUpper(confidence) + " \n"} {
+				if got := ScoreReplyVerdict(tc.label, input); got != want {
+					t.Errorf("ScoreReplyVerdict(%q, %q) = %d, want %d", tc.label, input, got, want)
+				}
+			}
+		}
+	}
+}
 
 func TestScoreRepliesChatBatchAndChunking(t *testing.T) {
 	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		if r.URL.Path != "/chat/completions" {
-			t.Errorf("unexpected path %s", r.URL.Path)
-		}
-		if got := r.Header.Get("x-opencode-session"); got != "ses_test" {
-			t.Errorf("session header = %q", got)
-		}
-		var req chatRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Fatal(err)
-		}
-		var payload string
-		user, _ := req.Messages[1].Content.(string)
-		if strings.Contains(user, "ID=1") {
-			payload = "```json\n" + `{"items":[{"id":1,"is_rating":true,"score":8.6},` +
-				`{"id":2,"is_rating":true,"score":2.0}]}` + "\n```"
-		} else {
-			payload = `{"items":[{"id":3,"is_rating":false,"score":-8},{"id":4,"is_rating":true,"score":-12}]}`
-		}
-
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]string{"content": payload}}},
-		})
+		serveReplyBatch(t, w, r)
 	}))
 	defer srv.Close()
 
@@ -62,12 +71,50 @@ func TestScoreRepliesChatBatchAndChunking(t *testing.T) {
 	if calls != 2 {
 		t.Fatalf("calls = %d, want 2", calls)
 	}
-	want := map[int]int{1: 9, 2: 0, 3: 0, 4: -9}
-	for id, w := range want {
-		if got[id] != w {
-			t.Errorf("id %d: got %d, want %d", id, got[id], w)
-		}
+	want := map[int]ReplyVerdict{
+		1: {Label: LabelPraiseStrong, Confidence: ConfidenceHigh, Reason: "laughing at meme", Score: 12},
+		2: {Label: LabelEngaged, Confidence: ConfidenceMedium, Reason: "just mild teasing"},
+		3: {Label: LabelPraise, Confidence: ConfidenceLow, Reason: "unclear post approval"},
+		4: {Label: LabelReject, Confidence: ConfidenceHigh, Reason: "rejects the post", Score: -12},
 	}
+	if !maps.Equal(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+func serveReplyBatch(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	if r.URL.Path != "/chat/completions" {
+		t.Errorf("unexpected path %s", r.URL.Path)
+	}
+	if got := r.Header.Get("x-opencode-session"); got != "ses_test" {
+		t.Errorf("session header = %q", got)
+	}
+	var req chatRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		t.Error(err)
+		return
+	}
+	if req.MaxTokens != 200 {
+		t.Errorf("max_tokens = %d, want 200", req.MaxTokens)
+	}
+	var payload string
+	user, _ := req.Messages[1].Content.(string)
+	if strings.Contains(user, "ID=1") {
+		payload = "```json\n" + `{"items":[
+				{"id":2,"reason":"just mild teasing","label":"engaged","confidence":"medium"},
+				{"id":1,"reason":" laughing at meme ","label":" PRAISE_STRONG ","confidence":" High "}
+			]}` + "\n```"
+	} else {
+		payload = `{"items":[
+				{"id":3,"reason":"unclear post approval","label":"praise","confidence":"maybe"},
+				{"id":4,"reason":"rejects the post","label":"reject","confidence":"high"}
+			]}`
+	}
+
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"choices": []map[string]any{{"message": map[string]string{"content": payload}}},
+	})
 }
 
 func TestScoreRepliesChatErrors(t *testing.T) {
@@ -79,8 +126,9 @@ func TestScoreRepliesChatErrors(t *testing.T) {
 	}{
 		{"refusal", 200, "Sorry, I cannot answer this question.", true},
 		{"malformed", 200, "{bad}", true},
-		{"omitted", 200, "{}", true},
-		{"rate limit", 429, "", false},
+		{"omitted", 200, `{"items":[{"id":2,"label":"neutral"}]}`, true},
+		{"unknown label", 200, `{"items":[{"id":1,"label":"negative","confidence":"high"}]}`, true},
+		{"missing label", 200, `{"items":[{"id":1,"confidence":"high"}]}`, true},
 		{"unavailable", 503, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -103,6 +151,50 @@ func TestScoreRepliesChatErrors(t *testing.T) {
 	}
 }
 
+func TestRateLimitError(t *testing.T) {
+	for _, tc := range []struct {
+		name, header string
+		want         time.Duration
+	}{
+		{"seconds", "37", 37 * time.Second},
+		{"absent", "", 0},
+		{"invalid", "later", 0},
+		{"negative", "-3", 0},
+		{"expired", "Sun, 06 Nov 1994 08:49:37 GMT", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.header != "" {
+					w.Header().Set("Retry-After", tc.header)
+				}
+				http.Error(w, "slow down", http.StatusTooManyRequests)
+			}))
+			defer srv.Close()
+			client, err := New(Config{APIKey: "test", BaseURL: srv.URL, HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.ScoreReplies(t.Context(), []ReplyInput{{ID: 1}})
+			var limit *RateLimitError
+			if !errors.As(err, &limit) || errors.Is(err, ErrInvalidResponse) {
+				t.Fatalf("expected rate limit error, got %v", err)
+			}
+			if limit.StatusCode != 429 || limit.Message != "slow down" || limit.RetryAfter != tc.want {
+				t.Errorf("got %+v, want retry after %s", *limit, tc.want)
+			}
+		})
+	}
+}
+
+func TestRetryAfterHTTPDate(t *testing.T) {
+	deadline := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	before := time.Until(deadline)
+	got := parseRetryAfter(deadline.Format(http.TimeFormat))
+	if got > before || got < time.Until(deadline) {
+		t.Errorf("retry after = %s, want until %s", got, deadline)
+	}
+}
+
 func TestScoreRepliesSystemOneDualGate(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/systemone" {
@@ -110,7 +202,8 @@ func TestScoreRepliesSystemOneDualGate(t *testing.T) {
 		}
 		var req systemOneRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Fatal(err)
+			t.Error(err)
+			return
 		}
 		_ = json.NewEncoder(w).Encode(dualGateResponse(req.State))
 	}))
@@ -130,30 +223,51 @@ func TestScoreRepliesSystemOneDualGate(t *testing.T) {
 		{ID: 1, ReplyBody: "кринж"},
 		{ID: 2, ReplyBody: "неуверен"},
 		{ID: 3, ReplyBody: "обычное обсуждение"},
+		{ID: 4, ReplyBody: "ору"},
+		{ID: 5, ReplyBody: "класс"},
+		{ID: 6, ReplyBody: "сомнительно"},
+		{ID: 7, ReplyBody: "не, ну такое"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got[1] != -9 || got[2] != 0 || got[3] != 0 {
-		t.Fatalf("got %+v, want {1:-9 2:0 3:0}", got)
+	want := map[int]ReplyVerdict{
+		1: {Label: LabelReject, Confidence: ConfidenceHigh, Score: -12},
+		2: {Label: LabelNeutral, Confidence: ConfidenceLow},
+		3: {Label: LabelNeutral, Confidence: ConfidenceLow},
+		4: {Label: LabelPraiseStrong, Confidence: ConfidenceHigh, Score: 12},
+		5: {Label: LabelPraise, Confidence: ConfidenceMedium, Score: 6},
+		6: {Label: LabelNeutral, Confidence: ConfidenceMedium},
+		7: {Label: LabelNeutral, Confidence: ConfidenceHigh},
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
 	}
 }
 
 func dualGateResponse(state string) systemOneResponse {
+	rating := 0.96
+	var intensity systemOneAnswer
 	switch {
 	case strings.Contains(state, "кринж"):
-		return systemOneResponse{Answers: map[string]systemOneAnswer{
-			"is_rating": {Noul: 0.96}, "intensity": {Score: 0.0, Confidence: 0.99},
-		}}
+		intensity = systemOneAnswer{Score: 0, Confidence: 0.99}
 	case strings.Contains(state, "неуверен"):
-		return systemOneResponse{Answers: map[string]systemOneAnswer{
-			"is_rating": {Noul: 0.90}, "intensity": {Score: 3.5, Confidence: 0.20},
-		}}
+		intensity = systemOneAnswer{Score: 3.5, Confidence: 0.20}
+	case strings.Contains(state, "ору"):
+		intensity = systemOneAnswer{Score: 4, Confidence: 0.95}
+	case strings.Contains(state, "класс"):
+		intensity = systemOneAnswer{Score: 3, Confidence: 0.60}
+	case strings.Contains(state, "сомнительно"):
+		intensity = systemOneAnswer{Score: 0, Confidence: 0.60}
+	case strings.Contains(state, "не, ну такое"):
+		intensity = systemOneAnswer{Score: 1, Confidence: 0.95}
 	default:
-		return systemOneResponse{Answers: map[string]systemOneAnswer{
-			"is_rating": {Noul: 0.20}, "intensity": {Score: 0.5, Confidence: 0.95},
-		}}
+		rating = 0.20
+		intensity = systemOneAnswer{Score: 0, Confidence: 0.95}
 	}
+	return systemOneResponse{Answers: map[string]systemOneAnswer{
+		"is_rating": {Noul: rating}, "intensity": intensity,
+	}}
 }
 
 func TestScoreEmojiModes(t *testing.T) {

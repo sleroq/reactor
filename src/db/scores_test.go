@@ -5,6 +5,7 @@ import (
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gotd/td/tg"
 )
@@ -41,6 +42,7 @@ func TestReplyScoresAndPhraseFallbackConsensus(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	checkPhraseCounts(t, database, "недооц", 5, 0, 0)
 	got, err := GetReplyScoresForParent(database, 10, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -57,6 +59,87 @@ func TestReplyScoresAndPhraseFallbackConsensus(t *testing.T) {
 	if !maps.Equal(fallbacks, want) {
 		t.Fatalf("phrase fallbacks = %v, want %v", fallbacks, want)
 	}
+}
+
+func checkPhraseCounts(t *testing.T, database *sql.DB, phrase string, wantPos, wantNeg, wantNone int) {
+	t.Helper()
+	var pos, neg, none int
+	const query = `SELECT posCount,negCount,noneCount FROM phrase_fallbacks WHERE phrase=?`
+	if err := database.QueryRow(query, phrase).Scan(&pos, &neg, &none); err != nil {
+		t.Fatal(err)
+	}
+	if pos != wantPos || neg != wantNeg || none != wantNone {
+		t.Fatalf("%q counts = (%d, %d, %d), want (%d, %d, %d)", phrase, pos, neg, none, wantPos, wantNeg, wantNone)
+	}
+}
+
+func migratedReplyDatabase(t *testing.T) *sql.DB {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	old, err := sql.Open("sqlite3", "reactor.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = old.Exec(`CREATE TABLE reply_scores (
+		chatId INTEGER, messageId INTEGER, parentId INTEGER, score INTEGER, model TEXT, scoredAt INTEGER,
+		PRIMARY KEY(chatId,messageId));
+		INSERT INTO reply_scores VALUES(10,4,1,-4,'old',1);
+		CREATE TABLE phrase_fallbacks (phrase TEXT PRIMARY KEY, posCount INTEGER, negCount INTEGER,
+			noneCount INTEGER, posSum INTEGER, negSum INTEGER, updatedAt INTEGER);
+		INSERT INTO phrase_fallbacks VALUES('test',0,10,0,0,-40,1);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	database, err := SetupDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	return database
+}
+
+func TestReplyScoreMigrationAndUpgrade(t *testing.T) {
+	database := migratedReplyDatabase(t)
+	entries, err := LoadParentReplyEntries(database, 10, 1)
+	legacy := ReplyScoreEntry{Score: -4, Model: "old", PromptVersion: 1}
+	if err != nil || entries[4] != legacy {
+		t.Fatalf("migrated entries: %+v, %v", entries, err)
+	}
+	v2 := ReplyScore{ChatID: 10, MessageID: 4, ParentID: 1, Score: 7, Phrase: "test",
+		Label: "positive", Confidence: "high", Reason: "praise", Model: "new", PromptVersion: 2}
+	stale := v2
+	stale.Score, stale.PromptVersion = -4, 1
+	if err := SaveReplyScores(database, []ReplyScore{v2, v2, stale}); err != nil {
+		t.Fatal(err)
+	}
+	if err := setupScores(database); err != nil {
+		t.Fatal(err)
+	}
+	entries, err = GetReplyEntriesForRange(database, 10, 0, 1)
+	want := ReplyScoreEntry{
+		Score: 7, Label: "positive", Confidence: "high", Reason: "praise", Model: "new", PromptVersion: 2,
+	}
+	if err != nil || entries[4] != want {
+		t.Fatalf("upgraded entries: %+v, %v", entries, err)
+	}
+	checkPhraseCounts(t, database, "test", 1, 0, 0)
+}
+
+func TestRefusedReplyCanBeReplacedAtSameVersion(t *testing.T) {
+	database := reactionDatabase(t)
+	s := ReplyScore{ChatID: 10, MessageID: 2, ParentID: 1, Model: "refused", Phrase: "test", PromptVersion: 2}
+	if err := SaveReplyScores(database, []ReplyScore{s}); err != nil {
+		t.Fatal(err)
+	}
+	s.Model, s.Score = "new", 6
+	if err := SaveReplyScores(database, []ReplyScore{s}); err != nil {
+		t.Fatal(err)
+	}
+	checkPhraseCounts(t, database, "test", 1, 0, 0)
 }
 
 func TestEmojiScoresPreserveManualOverride(t *testing.T) {
@@ -131,14 +214,14 @@ func replyBackfillDatabase(t *testing.T) *sql.DB {
 
 func TestUnscoredRepliesSkipsSelfCommandsAndScored(t *testing.T) {
 	database := replyBackfillDatabase(t)
-	pairs, err := UnscoredReplies(database, 10, 10, 0)
+	pairs, err := UnscoredReplies(database, 10, 10, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(pairs) != 1 || pairs[0].ReplyID != 5 {
 		t.Fatalf("got %+v, want only reply 5", pairs)
 	}
-	pairs, err = UnscoredReplies(database, 10, 10, 5)
+	pairs, err = UnscoredReplies(database, 10, 10, 5, 1)
 	if err != nil || len(pairs) != 0 {
 		t.Fatalf("before 5: %v %v", pairs, err)
 	}
@@ -150,10 +233,101 @@ func TestCountReplyBackfill(t *testing.T) {
 		ids  []int64
 		want int64
 	}{{[]int64{10, 20}, 1}, {[]int64{20}, 0}, {nil, 0}} {
-		scored, remaining, err := CountReplyBackfill(database, tc.ids)
+		scored, remaining, err := CountReplyBackfill(database, tc.ids, 0)
 		if err != nil || scored != tc.want || remaining != tc.want {
 			t.Fatalf("chats %v scored %d remaining %d err %v", tc.ids, scored, remaining, err)
 		}
+	}
+}
+
+func TestReplyBackfillPromptVersion(t *testing.T) {
+	database := replyBackfillDatabase(t)
+	check := func(wantScored, wantRemaining int64, wantBefore5 int) {
+		t.Helper()
+		scored, remaining, err := CountReplyBackfill(database, []int64{10}, 2)
+		if err != nil || scored != wantScored || remaining != wantRemaining {
+			t.Fatalf("scored %d remaining %d err %v", scored, remaining, err)
+		}
+		pairs, err := UnscoredReplies(database, 10, 10, 5, 2)
+		if err != nil || len(pairs) != wantBefore5 {
+			t.Fatalf("before 5: %v %v", pairs, err)
+		}
+	}
+	check(0, 2, 1)
+	score := ReplyScore{ChatID: 10, ParentID: 1, MessageID: 4, PromptVersion: 2}
+	if err := SaveReplyScores(database, []ReplyScore{score}); err != nil {
+		t.Fatal(err)
+	}
+	check(1, 1, 0)
+}
+
+func TestReplyScoreRangesFollowParent(t *testing.T) {
+	database := replyBackfillDatabase(t)
+	// The reply (ID 4, timestamp 103) falls outside both parent windows.
+	check := func(score int) {
+		t.Helper()
+		want := map[int]int{4: score}
+		byID, err := GetReplyScoresForRange(database, 10, 0, 1)
+		if err != nil || !maps.Equal(byID, want) {
+			t.Fatalf("parent ID window: %v, %v; want %v", byID, err, want)
+		}
+		byDate, err := GetReplyScoresForMessagesBetween(database, 10, time.Unix(100, 0), time.Unix(101, 0))
+		if err != nil || !maps.Equal(byDate, want) {
+			t.Fatalf("parent date window: %v, %v; want %v", byDate, err, want)
+		}
+	}
+	check(8)
+	upgrade := ReplyScore{ChatID: 10, ParentID: 1, MessageID: 4, Score: 12, Label: "praise_strong", PromptVersion: 2}
+	if err := SaveReplyScores(database, []ReplyScore{upgrade}); err != nil {
+		t.Fatal(err)
+	}
+	check(12)
+}
+
+func TestRatingInputsForParents(t *testing.T) {
+	database := replyBackfillDatabase(t)
+	ids := []int{1, 1, 5}
+	messages, err := GetMessagesByIDs(database, 10, ids)
+	if err != nil || len(messages) != 2 || messages[0].ID != 1 || messages[1].ID != 5 {
+		t.Fatalf("messages: %+v, %v", messages, err)
+	}
+	replies, err := GetRepliesForParents(database, 10, ids)
+	if err != nil || len(replies) != 4 {
+		t.Fatalf("replies: %+v, %v", replies, err)
+	}
+}
+
+func TestReactionsForParents(t *testing.T) {
+	database := replyBackfillDatabase(t)
+	for _, id := range []int{1, 2} {
+		reaction := Reaction{ChatID: 10, UserID: 30, MessageID: id, Emoticon: "👍"}
+		if err := SaveReaction(database, reaction); err != nil {
+			t.Fatal(err)
+		}
+		if err := SaveReactionContextScore(database, 10, id, "👍", 6, "good", "model"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := []int{1, 1, 5}
+	reactions, err := GetReactionsForParents(database, 10, ids)
+	if err != nil || len(reactions) != 1 || reactions[0].MessageID != 1 {
+		t.Fatalf("reactions: %+v, %v", reactions, err)
+	}
+	contexts, err := GetReactionContextScoresForParents(database, 10, ids)
+	if err != nil || len(contexts) != 1 || contexts[1]["👍"].Score != 6 {
+		t.Fatalf("contexts: %+v, %v", contexts, err)
+	}
+}
+
+func TestReplyEntriesForParents(t *testing.T) {
+	database := replyBackfillDatabase(t)
+	entries, err := GetReplyEntriesForParents(database, 10, []int{1, 5})
+	if err != nil || len(entries) != 1 || entries[4].Score != 8 || entries[4].PromptVersion != 1 {
+		t.Fatalf("entries: %+v, %v", entries, err)
+	}
+	between, err := GetReplyEntriesForMessagesBetween(database, 10, time.Unix(100, 0), time.Unix(101, 0))
+	if err != nil || !maps.Equal(between, entries) {
+		t.Fatalf("between: %+v, %v", between, err)
 	}
 }
 
@@ -163,8 +337,8 @@ func TestReplyBackfillPlans(t *testing.T) {
 		name, query string
 		args        []any
 	}{
-		{"CountReplyBackfill", countReplyBackfillQuery(3), []any{10, 20, 30}},
-		{"UnscoredReplies", unscoredRepliesQuery, []any{10, 100, 10}},
+		{"CountReplyBackfill", countReplyBackfillQuery(3), []any{2, 10, 20, 30}},
+		{"UnscoredReplies", unscoredRepliesQuery, []any{2, 10, 100, 10}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rows, err := database.Query("EXPLAIN QUERY PLAN "+tc.query, tc.args...)

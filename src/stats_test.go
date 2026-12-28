@@ -76,10 +76,10 @@ func snapshotReader(t *testing.T) *sql.DB {
  (42,1,987654321012345678,'channel:99',99,512,20,'photo',44,26,1);
  INSERT INTO message_ratings(chatId,messageId,groupedId,category,peakScore,lastScore,lastThreshold,
  reactionsPos,reactionsNeg,positiveReplies,repliesBonus,stopWordPenalty,evaluatedAt,
- negativeReplies,repliesPos,repliesNeg,critiqueNeg,sympathyNeg,paidStars) VALUES
- (42,1,987654321012345678,'photo',49,44,27,53,-9,1,0,0,30,1,8,-8,-6,-3,4),
- (42,4,0,'text',1,-1,35,0,-1,0,0,0,35,0,0,0,0,0,0),
- (43,5,0,'text',1,1,35,1,0,0,0,0,35,0,0,0,0,0,0);
+ negativeReplies,repliesPos,repliesNeg,critiqueNeg,sympathyNeg) VALUES
+ (42,1,987654321012345678,'photo',49,44,27,53,-9,1,0,0,30,1,8,-8,-6,-3),
+ (42,4,0,'text',1,-1,35,0,-1,0,0,0,35,0,0,0,0,0),
+ (43,5,0,'text',1,1,35,1,0,0,0,0,35,0,0,0,0,0);
  INSERT INTO channel_posts(destChannelId,destMessageId,postedAt,sourceChatId,sourceMessageId,views,forwardsCount,reactionsTotal,reactionsJson) VALUES
  (99,512,21,0,0,412,3,19,'{"❤":12,"🔥":7}'),(99,513,31,42,4,0,0,0,'{}');
  INSERT INTO threshold_history VALUES(42,30,35,26,26,480,0),(42,10,31,23,23,10,1);`)
@@ -99,27 +99,27 @@ func seedVoterDays(t *testing.T, writer *sql.DB) {
  (42,10,8,'2024-03-10 21:00:01',0,''),(42,11,8,'2024-03-10 21:00:02',0,''),
  (42,12,5,'2024-03-10 21:00:00',0,''),(42,13,-1,'2024-03-10 21:00:00',0,''),
  (43,1,2,'2024-03-10 21:00:00',0,'');
- INSERT INTO reply_scores VALUES
- (42,9,1,8,'model',1),(42,10,1,-7,'model',1),(42,11,1,0,'model',1),
- (42,12,1,-4,'model',1),(42,13,1,7,'model',1),(42,2,1,8,'model',1);
+ INSERT INTO reply_scores(chatId,messageId,parentId,score,model,scoredAt,promptVersion) VALUES
+ (42,9,1,8,'model',1,1),(42,10,1,-7,'model',1,1),(42,11,1,0,'model',1,1),
+ (42,12,1,-12,'model',1,2),(42,13,1,7,'model',1,1),(42,2,1,8,'model',1,1);
  INSERT INTO custom_emoji_scores VALUES(20,'👍',-6,'','model',1);
  INSERT INTO emoji_scores VALUES('❌',-9,'manual',1),('❤',-8,'manual',1);
  INSERT INTO reaction_context_scores VALUES(42,1,'😭',7,'joke','model',1),(42,2,'😭',-3,'sad','model',1);
- INSERT INTO reactions(chatId,messageId,userId,emoticon,documentId,paidStars,sentDate,flags,big) VALUES
- (42,1,8,'😭️',0,0,'2024-03-10 20:59:59',0,0),
- (42,1,8,'👎',0,0,'2024-03-10 21:00:00',0,0),
- (42,2,8,'😭',0,0,'2024-03-10 20:59:59',0,0),
- (42,6,8,'👎',0,0,'2024-03-10 20:59:59',0,0),
- (42,6,8,'⭐',0,4,'2024-03-10 21:00:00',0,0),
- (42,7,8,'👍',20,0,'0001-01-01 00:00:00',0,0),
- (42,8,8,'❌',0,0,'2024-03-10 21:00:00',0,0),
- (42,1,9,'❤️',21,0,'2024-03-10 20:59:59',0,0),
- (42,2,9,'😢',0,0,'2024-03-10 21:00:00',0,0),
- (42,1,2,'👍',0,0,'2024-03-10 12:00:00',0,0),
- (42,1,-1,'⭐',0,4,'2024-03-10 12:00:00',0,0),
- (42,1,12,'🤨',0,0,'2024-03-10 12:00:00',0,0),
- (42,1,13,'unknown',0,0,'2024-03-10 12:00:00',0,0),
- (43,1,8,'🔥',0,0,'2024-03-10 12:00:00',0,0);`)
+ INSERT INTO reactions(chatId,messageId,userId,emoticon,documentId,sentDate,flags,big) VALUES
+ (42,1,8,'😭️',0,'2024-03-10 20:59:59',0,0),
+ (42,1,8,'👎',0,'2024-03-10 21:00:00',0,0),
+ (42,2,8,'😭',0,'2024-03-10 20:59:59',0,0),
+ (42,6,8,'⭐',0,'2024-03-10 21:00:00',0,0),
+ (42,6,8,'👎',0,'2024-03-10 20:59:59',0,0),
+ (42,7,8,'👍',20,'0001-01-01 00:00:00',0,0),
+ (42,8,8,'❌',0,'2024-03-10 21:00:00',0,0),
+ (42,1,9,'❤️',21,'2024-03-10 20:59:59',0,0),
+ (42,2,9,'😢',0,'2024-03-10 21:00:00',0,0),
+ (42,1,2,'👍',0,'2024-03-10 12:00:00',0,0),
+ (42,1,-1,'👍',0,'2024-03-10 12:00:00',0,0),
+ (42,1,12,'🤨',0,'2024-03-10 12:00:00',0,0),
+ (42,1,13,'unknown',0,'2024-03-10 12:00:00',0,0),
+ (43,1,8,'🔥',0,'2024-03-10 12:00:00',0,0);`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func checkSnapshotPosts(t *testing.T, records []map[string]any, check func(int, 
 	{"type":"post", "messageId":1, "groupedId":"987654321012345678", "category":"photo",
 	"decisionRepliesBonus":5,"lastScore":44,"evaluatedAt":"1970-01-01T00:00:30Z","canStillForward":false,
 	"status":"forwarded", "score":44, "peakScore":49, "threshold":26, "closerId":8, "scoutIds":[7,8], "reactionsPos":53,
-	"reactionsNeg":-9, "critiqueNeg":-6, "sympathyNeg":-3, "paidStars":4,
+	"reactionsNeg":-9, "critiqueNeg":-6, "sympathyNeg":-3,
 	"positiveReplies":1, "negativeReplies":1, "repliesPos":8, "repliesNeg":-8, "repliesBonus":0, "stopWordPenalty":0,
 	"thresholdReachedAt":"1970-01-01T00:00:17Z",
 	"forwardedAt":"1970-01-01T00:00:20Z", "noQuote":true, "destChannelId":-1000000000099,
@@ -172,7 +172,7 @@ func checkSnapshotPosts(t *testing.T, records []map[string]any, check func(int, 
 	{"type":"post", "messageId":3, "groupedId":null, "category":"text", "status":"held",
 	"decisionRepliesBonus":null,"lastScore":null,"evaluatedAt":null,"canStillForward":false,
 	"score":14, "peakScore":14, "threshold":null, "closerId":null, "scoutIds":null, "reactionsPos":0, "reactionsNeg":0,
-	"critiqueNeg":0, "sympathyNeg":0, "paidStars":0, "negativeReplies":0, "repliesPos":0, "repliesNeg":0,
+	"critiqueNeg":0, "sympathyNeg":0, "negativeReplies":0, "repliesPos":0, "repliesNeg":0,
 	"positiveReplies":0, "repliesBonus":0, "stopWordPenalty":0, "thresholdReachedAt":null, "forwardedAt":null,
 	"noQuote":null, "destChannelId":null, "destMessageId":null, "channelReactions":null,
 	"channelReactionsByEmoji":null, "channelViews":null, "channelForwards":null,
@@ -183,21 +183,21 @@ func checkSnapshotPosts(t *testing.T, records []map[string]any, check func(int, 
 }
 
 func checkVoterDays(check func(int, string)) {
-	check(7, `{"type":"voter_day","day":"2024-03-10","userId":8,"posReactions":1,"critiqueReactions":1,
- "positiveEmojis":{"😭️":1},"critiqueEmojis":{"custom:20":1},
- "sympathyReactions":1,"paidStars":0,"posReplies":0,"negReplies":0,"posScore":7,"negScore":-6}`)
+	check(7, `{"type":"voter_day","day":"2024-03-10","userId":8,"posReactions":1,"critiqueReactions":2,
+ "positiveEmojis":{"😭️":1},"critiqueEmojis":{"custom:20":1,"👎":1},
+ "sympathyReactions":1,"posReplies":0,"negReplies":0,"posScore":7,"negScore":-14}`)
 	check(8, `{"type":"voter_day","day":"2024-03-10","userId":9,"posReactions":1,"critiqueReactions":0,
  "positiveEmojis":{"custom:21":1},"critiqueEmojis":{},
- "sympathyReactions":0,"paidStars":0,"posReplies":0,"negReplies":0,"posScore":9,"negScore":0}`)
+ "sympathyReactions":0,"posReplies":0,"negReplies":0,"posScore":9,"negScore":0}`)
 	check(9, `{"type":"voter_day","day":"2024-03-11","userId":5,"posReactions":0,"critiqueReactions":0,
  "positiveEmojis":{},"critiqueEmojis":{},
- "sympathyReactions":0,"paidStars":0,"posReplies":0,"negReplies":1,"posScore":0,"negScore":-4}`)
-	check(10, `{"type":"voter_day","day":"2024-03-11","userId":8,"posReactions":1,"critiqueReactions":1,
+ "sympathyReactions":0,"posReplies":0,"negReplies":1,"posScore":0,"negScore":-12}`)
+	check(10, `{"type":"voter_day","day":"2024-03-11","userId":8,"posReactions":0,"critiqueReactions":1,
  "positiveEmojis":{},"critiqueEmojis":{"❌":1},
- "sympathyReactions":0,"paidStars":4,"posReplies":1,"negReplies":1,"posScore":24,"negScore":-16}`)
+ "sympathyReactions":0,"posReplies":1,"negReplies":1,"posScore":8,"negScore":-16}`)
 	check(11, `{"type":"voter_day","day":"2024-03-11","userId":9,"posReactions":0,"critiqueReactions":0,
  "positiveEmojis":{},"critiqueEmojis":{},
- "sympathyReactions":1,"paidStars":0,"posReplies":0,"negReplies":0,"posScore":0,"negScore":0}`)
+ "sympathyReactions":1,"posReplies":0,"negReplies":0,"posScore":0,"negScore":0}`)
 }
 
 func checkGeneratedAt(t *testing.T, header map[string]any) {

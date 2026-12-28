@@ -8,7 +8,7 @@ import (
 
 type RatingBreakdown struct {
 	Score, ReactionsPos, ReactionsNeg    int
-	CritiqueNeg, SympathyNeg, PaidStars  int
+	CritiqueNeg, SympathyNeg             int
 	PositiveReplies, NegativeReplies     int
 	RepliesPos, RepliesNeg, RepliesBonus int
 	StopWordPenalty                      int
@@ -25,22 +25,28 @@ type Rating struct {
 	EvaluatedAt int64
 }
 
-const upsertRating = `INSERT INTO message_ratings
+const writeRating = `INSERT INTO message_ratings
  (chatId,messageId,groupedId,category,peakScore,lastScore,lastThreshold,
- reactionsPos,reactionsNeg,critiqueNeg,sympathyNeg,paidStars,positiveReplies,negativeReplies,
+ reactionsPos,reactionsNeg,critiqueNeg,sympathyNeg,positiveReplies,negativeReplies,
  repliesPos,repliesNeg,repliesBonus,stopWordPenalty,evaluatedAt)
- VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+ VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
  ON CONFLICT(chatId,messageId) DO UPDATE SET category=excluded.category,
- peakScore=max(peakScore,excluded.peakScore),lastScore=excluded.lastScore,lastThreshold=coalesce(excluded.lastThreshold,lastThreshold),
+ lastScore=excluded.lastScore,lastThreshold=coalesce(excluded.lastThreshold,lastThreshold),
  reactionsPos=excluded.reactionsPos,reactionsNeg=excluded.reactionsNeg,
- critiqueNeg=excluded.critiqueNeg,sympathyNeg=excluded.sympathyNeg,paidStars=excluded.paidStars,
+ critiqueNeg=excluded.critiqueNeg,sympathyNeg=excluded.sympathyNeg,
  positiveReplies=excluded.positiveReplies,negativeReplies=excluded.negativeReplies,
  repliesPos=excluded.repliesPos,repliesNeg=excluded.repliesNeg,
  repliesBonus=excluded.repliesBonus,stopWordPenalty=excluded.stopWordPenalty,evaluatedAt=excluded.evaluatedAt`
 
+// Live observations accumulate peaks; corrections replace peaks from obsolete scoring rules.
+const (
+	upsertRating    = writeRating + `,peakScore=max(peakScore,excluded.peakScore)`
+	recomputeRating = writeRating + `,peakScore=excluded.peakScore`
+)
+
 func (r Rating) args() []any {
 	return []any{r.ChatID, r.MessageID, r.GroupedID, r.Category, r.Score, r.Threshold,
-		r.ReactionsPos, r.ReactionsNeg, r.CritiqueNeg, r.SympathyNeg, r.PaidStars, r.PositiveReplies, r.NegativeReplies,
+		r.ReactionsPos, r.ReactionsNeg, r.CritiqueNeg, r.SympathyNeg, r.PositiveReplies, r.NegativeReplies,
 		r.RepliesPos, r.RepliesNeg, r.RepliesBonus, r.StopWordPenalty, r.EvaluatedAt}
 }
 
@@ -110,7 +116,8 @@ func SaveThresholds(db *sql.DB, chat int64, at time.Time, s ThresholdSample, est
 
 // Include historical forwards from sources that are no longer watched.
 func LegacyChats(ctx context.Context, db *sql.DB) (map[int64]bool, error) {
-	rows, err := db.QueryContext(ctx, `SELECT DISTINCT chatId FROM messages WHERE forwarded=1`)
+	const query = `SELECT chatId FROM messages WHERE forwarded=1 UNION SELECT chatId FROM message_ratings`
+	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +145,8 @@ func LegacyBatch(db *sql.DB, chat int64, after int) ([]Message, []Reaction, []Me
 		return nil, nil, nil, err
 	}
 	last := messages[len(messages)-1].ID
-	rows, err = db.Query(selectReactions+`WHERE chatId=? AND messageId>? AND messageId<=?`, chat, after, last)
+	const batchReactions = selectReactions + `WHERE chatId=? AND messageId>? AND messageId<=? AND ` + sourceReaction
+	rows, err = db.Query(batchReactions, chat, after, last)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -154,21 +162,51 @@ func LegacyBatch(db *sql.DB, chat int64, after int) ([]Message, []Reaction, []Me
 	return messages, reactions, replies, err
 }
 
-func HeldIDs(db *sql.DB, chat int64) (map[int]bool, error) {
-	rows, err := db.Query(`SELECT messageId FROM held_posts WHERE chatId=?`, chat)
+func LegacyRatingIDs(db *sql.DB, chat int64, watched bool) (map[int]bool, error) {
+	rows, err := db.Query(`SELECT messageId FROM message_ratings WHERE chatId=?1
+		UNION SELECT messageId FROM held_posts WHERE chatId=?1 AND ?2`, chat, watched)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	held := make(map[int]bool)
+	ids := make(map[int]bool)
 	for rows.Next() {
 		var id int
 		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		held[id] = true
+		ids[id] = true
 	}
-	return held, rows.Err()
+	return ids, rows.Err()
+}
+
+// RatedParentIDs expands affected albums so we can reselect their strongest member.
+func RatedParentIDs(db *sql.DB, chatID int64, ids []int) (map[int]int, error) {
+	const query = `WITH affected AS (
+		SELECT DISTINCT CASE WHEN m.groupedId!=0 THEN
+			(SELECT min(id) FROM messages WHERE chatId=?1 AND groupedId=m.groupedId)
+			ELSE m.id END AS parentId
+		FROM messages m WHERE m.chatId=?1 AND m.id IN (SELECT value FROM json_each(?2))
+	)
+	SELECT r.messageId, r.messageId FROM affected a JOIN message_ratings r ON r.chatId=?1 AND r.messageId=a.parentId
+	UNION ALL
+	SELECT m.id, r.messageId FROM affected a JOIN message_ratings r ON r.chatId=?1 AND r.messageId=a.parentId
+	JOIN messages m ON m.chatId=?1 AND m.groupedId=r.groupedId
+	WHERE r.groupedId!=0 AND m.id!=r.messageId`
+	rows, err := queryMessageIDs(db, query, chatID, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	parents := make(map[int]int)
+	for rows.Next() {
+		var id, parent int
+		if err := rows.Scan(&id, &parent); err != nil {
+			return nil, err
+		}
+		parents[id] = parent
+	}
+	return parents, rows.Err()
 }
 
 func SaveLegacyBatch(db *sql.DB, ratings, forwards []Rating, destination string, channel int64) error {
@@ -177,8 +215,7 @@ func SaveLegacyBatch(db *sql.DB, ratings, forwards []Rating, destination string,
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// Refresh even unchanged scores: older snapshots lack the sentiment breakdown.
-	stmt, err := tx.Prepare(upsertRating)
+	stmt, err := tx.Prepare(recomputeRating)
 	if err != nil {
 		return err
 	}

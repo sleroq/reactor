@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS message_ratings (
  positiveReplies INTEGER NOT NULL DEFAULT 0, repliesBonus INTEGER NOT NULL DEFAULT 0,
  stopWordPenalty INTEGER NOT NULL DEFAULT 0, evaluatedAt INTEGER NOT NULL,
  negativeReplies INTEGER NOT NULL DEFAULT 0, repliesPos INTEGER NOT NULL DEFAULT 0, repliesNeg INTEGER NOT NULL DEFAULT 0,
- critiqueNeg INTEGER NOT NULL DEFAULT 0, sympathyNeg INTEGER NOT NULL DEFAULT 0, paidStars INTEGER NOT NULL DEFAULT 0,
+ critiqueNeg INTEGER NOT NULL DEFAULT 0, sympathyNeg INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(chatId,messageId));
 CREATE INDEX IF NOT EXISTS message_ratings_chat_peak ON message_ratings(chatId,peakScore);
 CREATE TABLE IF NOT EXISTS threshold_history (
@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS backfill_meta (key TEXT PRIMARY KEY, value TEXT NOT N
 	}
 
 	const query = `SELECT EXISTS(SELECT 1 FROM pragma_table_info('message_ratings') WHERE name = ? COLLATE NOCASE)`
-	for _, column := range []string{"negativeReplies", "repliesPos", "repliesNeg", "critiqueNeg", "sympathyNeg", "paidStars"} {
+	for _, column := range []string{"negativeReplies", "repliesPos", "repliesNeg", "critiqueNeg", "sympathyNeg"} {
 		var exists bool
 		if err := db.QueryRow(query, column).Scan(&exists); err != nil {
 			return errors.Errorf("checking rating columns: %w", err)
@@ -68,9 +68,11 @@ CREATE TABLE IF NOT EXISTS backfill_meta (key TEXT PRIMARY KEY, value TEXT NOT N
 
 // Keep one post's reactions in insertion order, with a bounded window of context scores.
 func VisitVoterReactions(ctx context.Context, tx *sql.Tx, chat int64, visit func([]Reaction, map[string]EmojiScoreEntry)) error {
-	const query = `SELECT r.messageId,r.userId,coalesce(r.emoticon,''),coalesce(r.documentId,0),r.paidStars,r.sentDate,m.sentDate
+	const query = `SELECT r.messageId,r.userId,coalesce(r.emoticon,''),coalesce(r.documentId,0),r.sentDate,m.sentDate
  FROM reactions r JOIN live_messages m ON m.chatId=r.chatId AND m.id=r.messageId
- WHERE r.chatId=? AND r.userId>0 AND r.userId!=m.userId ORDER BY r.messageId,r.rowid`
+ WHERE r.chatId=? AND r.userId>0 AND r.userId!=m.userId AND ` + sourceReaction + `
+ AND NOT EXISTS (SELECT 1 FROM ignored_users iu WHERE iu.userId = r.userId)
+ ORDER BY r.messageId,r.rowid`
 	rows, err := tx.QueryContext(ctx, query, chat)
 	if err != nil {
 		return err
@@ -106,7 +108,7 @@ func VisitVoterReactions(ctx context.Context, tx *sql.Tx, chat int64, visit func
 func scanVoterReaction(rows *sql.Rows) (Reaction, error) {
 	var r Reaction
 	var parentDate time.Time
-	if err := rows.Scan(&r.MessageID, &r.UserID, &r.Emoticon, &r.DocumentID, &r.PaidStars, &r.SentDate, &parentDate); err != nil {
+	if err := rows.Scan(&r.MessageID, &r.UserID, &r.Emoticon, &r.DocumentID, &r.SentDate, &parentDate); err != nil {
 		return Reaction{}, err
 	}
 	if r.SentDate.IsZero() || r.SentDate.Unix() == 0 {
@@ -119,7 +121,9 @@ func VisitVoterReplies(ctx context.Context, tx *sql.Tx, chat int64, visit func(t
 	const query = `SELECT rep.sentDate,rep.userId,rs.score FROM reply_scores rs
  JOIN live_messages rep ON rep.chatId=rs.chatId AND rep.id=rs.messageId
  JOIN live_messages par ON par.chatId=rs.chatId AND par.id=rs.parentId
- WHERE rs.chatId=? AND rs.score!=0 AND rep.userId>0 AND rep.userId!=par.userId`
+ WHERE rs.chatId=? AND rs.score!=0 AND rep.userId>0 AND rep.userId!=par.userId
+ AND NOT EXISTS (SELECT 1 FROM ignored_users iu WHERE iu.userId = rep.userId)
+ AND NOT (rs.promptVersion < 2 AND rs.score = -4)`
 	rows, err := tx.QueryContext(ctx, query, chat)
 	if err != nil {
 		return err

@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"math"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -16,7 +17,7 @@ import (
 // Classifier scores chat replies and reactions via an external model.
 type Classifier interface {
 	Model() string
-	ScoreReplies(ctx context.Context, inputs []classifier.ReplyInput) (map[int]int, error)
+	ScoreReplies(ctx context.Context, inputs []classifier.ReplyInput) (map[int]classifier.ReplyVerdict, error)
 	ScoreEmoji(ctx context.Context, emoticon string) (int, error)
 	ScoreCustomEmoji(ctx context.Context, alt string, image []byte, mimeType string) (int, string, error)
 	ScoreContextualReaction(ctx context.Context, in classifier.ReactionContextInput) (int, string, error)
@@ -25,7 +26,8 @@ type Classifier interface {
 type scoreContext struct {
 	observe         func(db.Reaction, int)
 	trace           *ratingTrace
-	replyScores     map[int]int
+	replyScores     map[int]db.ReplyScoreEntry
+	ignoredUsers    map[int64]bool
 	phraseFallbacks map[string]int
 	emojiScores     map[string]db.EmojiScoreEntry
 	customScores    map[int64]db.EmojiScoreEntry
@@ -35,6 +37,10 @@ type scoreContext struct {
 func (m Monitor) loadSharedScores() (scoreContext, error) {
 	var scores scoreContext
 	var err error
+	scores.ignoredUsers, err = db.LoadIgnoredUserIDs(m.db)
+	if err != nil {
+		return scoreContext{}, err
+	}
 	scores.phraseFallbacks, err = db.LoadPhraseFallbacks(m.db)
 	if err != nil {
 		return scoreContext{}, err
@@ -57,12 +63,8 @@ func (m Monitor) loadScoreContextForParent(chatID int64, parentID int, trace *ra
 
 func (m Monitor) parentScores(scores scoreContext, chatID int64, parentID int, trace *ratingTrace) (scoreContext, error) {
 	scores.trace = trace
-	var models map[int]string
-	if trace != nil {
-		models = trace.models
-	}
 	var err error
-	scores.replyScores, err = db.LoadParentReplyScores(m.db, chatID, parentID, models)
+	scores.replyScores, err = db.LoadParentReplyEntries(m.db, chatID, parentID)
 	if err != nil {
 		return scoreContext{}, err
 	}
@@ -86,7 +88,7 @@ func (m Monitor) ensureClassified(ctx context.Context, msg db.Message, reactions
 	seenCustom := make(map[int64]bool)
 	seen := make(map[string]bool)
 	for _, r := range reactions {
-		if isPaid(r) {
+		if scores.ignoredUsers[r.UserID] {
 			continue
 		}
 		if id := r.DocumentID; id != 0 {
@@ -191,10 +193,10 @@ func (m Monitor) classifyUnknownEmoji(ctx context.Context, norm string, scores *
 func (m Monitor) classifyUncachedReplies(ctx context.Context, msg db.Message, replies []db.Message, scores *scoreContext) {
 	var pairs []db.ReplyPair
 	for _, reply := range replies {
-		if !isClassifiableReply(reply, msg) {
+		if scores.ignoredUsers[reply.UserID] || !isClassifiableReply(reply, msg) {
 			continue
 		}
-		if _, ok := scores.replyScores[reply.ID]; ok {
+		if scores.replyScores[reply.ID].PromptVersion >= classifier.CurrentReplyPromptVersion {
 			continue
 		}
 		pair := db.ReplyPair{
@@ -218,9 +220,9 @@ func (m Monitor) classifyUncachedReplies(ctx context.Context, msg db.Message, re
 	}
 
 	for _, row := range rows {
-		scores.replyScores[row.MessageID] = row.Score
-		if scores.trace != nil {
-			scores.trace.models[row.MessageID] = row.Model
+		scores.replyScores[row.MessageID] = db.ReplyScoreEntry{
+			Score: row.Score, Label: row.Label, Confidence: row.Confidence, Reason: row.Reason,
+			Model: row.Model, PromptVersion: row.PromptVersion,
 		}
 	}
 	if err := db.SaveReplyScores(m.db, rows); err != nil {
@@ -262,7 +264,7 @@ func (m Monitor) classifyBackfillLoop(ctx context.Context, ids []int64, liveLimi
 		refresh := time.Since(lastRefresh) >= time.Minute || (!complete && remaining == 0)
 		if refresh {
 			var err error
-			scored, remaining, err = db.CountReplyBackfill(m.db, ids)
+			scored, remaining, err = db.CountReplyBackfill(m.db, ids, classifier.CurrentReplyPromptVersion)
 			if err != nil {
 				return err
 			}
@@ -280,25 +282,37 @@ func (m Monitor) classifyBackfillLoop(ctx context.Context, ids []int64, liveLimi
 		complete = remaining == 0
 
 		var n int64
+		var backoff time.Duration
 		if !complete {
-			n = m.backfillReplyPass(ctx, ids, cursors, liveLimited)
+			n, backoff = m.backfillReplyPass(ctx, ids, cursors, liveLimited)
 		}
 		processed += n
 		scored += n
 		remaining = max(0, remaining-n)
-		if err := waitReplyBackfill(ctx, n, remaining); err != nil {
+		if err := waitReplyBackfill(ctx, replyBackfillDelay(n, remaining, backoff)); err != nil {
 			return err
 		}
 	}
 }
 
-func waitReplyBackfill(ctx context.Context, n, remaining int64) error {
-	delay := time.Minute
-	if n > 0 {
-		if remaining == 0 {
-			return nil
-		}
-		delay = 2 * time.Second
+const replyBatchInterval = 2 * time.Second
+
+func replyBackfillDelay(n, remaining int64, backoff time.Duration) time.Duration {
+	switch {
+	case backoff > 0:
+		return backoff
+	case n == 0:
+		return time.Minute
+	case remaining == 0:
+		return 0
+	default:
+		return replyBatchInterval
+	}
+}
+
+func waitReplyBackfill(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return ctx.Err()
 	}
 	select {
 	case <-ctx.Done():
@@ -330,24 +344,34 @@ func resetReplyCursors(cursors []int, remaining int64) {
 	}
 }
 
-func (m Monitor) backfillReplyPass(ctx context.Context, ids []int64, cursors []int, liveLimited *atomic.Bool) int64 {
+func (m Monitor) backfillReplyPass(ctx context.Context, ids []int64, cursors []int, liveLimited *atomic.Bool) (int64, time.Duration) {
 	var processed int64
+	var nextBatch time.Time
 	for i, id := range ids {
-		if ctx.Err() != nil || liveLimited.Load() {
-			break
-		}
 		if cursors[i] < 0 {
 			continue
 		}
+		if waitReplyBackfill(ctx, time.Until(nextBatch)) != nil || liveLimited.Load() {
+			break
+		}
 		n, next, err := m.backfillReplyBatch(ctx, id, 10, cursors[i])
 		if err != nil {
+			var rl *classifier.RateLimitError
+			if errors.As(err, &rl) {
+				delay := max(rl.RetryAfter, 15*time.Second)
+				m.logger.Warnw("reply backfill rate limited", "chat", id, "retry_after", delay, "error", err)
+				return processed, delay
+			}
 			m.logger.Warnw("reply score backfill batch failed", "chat", id, "error", err)
 			continue
 		}
 		cursors[i] = next
 		processed += n
+		if n > 0 {
+			nextBatch = time.Now().Add(replyBatchInterval)
+		}
 	}
-	return processed
+	return processed, 0
 }
 
 func (m Monitor) scoreReplyPairs(ctx context.Context, pairs []db.ReplyPair, timeout time.Duration) ([]db.ReplyScore, error) {
@@ -365,7 +389,10 @@ func (m Monitor) scoreReplyPairs(ctx context.Context, pairs []db.ReplyPair, time
 		if len(pairs) == 1 {
 			p := pairs[0]
 			m.logger.Warnw("classifier refused reply", "chat", p.ChatID, "message", p.ReplyID, "error", err)
-			return []db.ReplyScore{{ChatID: p.ChatID, MessageID: p.ReplyID, ParentID: p.ParentID, Model: "refused"}}, nil
+			return []db.ReplyScore{{
+				ChatID: p.ChatID, MessageID: p.ReplyID, ParentID: p.ParentID,
+				Model: "refused", PromptVersion: classifier.CurrentReplyPromptVersion,
+			}}, nil
 		}
 		mid := len(pairs) / 2
 		left, err := m.scoreReplyPairs(ctx, pairs[:mid], timeout)
@@ -384,9 +411,11 @@ func (m Monitor) scoreReplyPairs(ctx context.Context, pairs []db.ReplyPair, time
 
 	rows := make([]db.ReplyScore, len(pairs))
 	for i, p := range pairs {
+		verdict := classified[p.ReplyID]
 		rows[i] = db.ReplyScore{
 			ChatID: p.ChatID, MessageID: p.ReplyID, ParentID: p.ParentID,
-			Score: classified[p.ReplyID], Model: m.classifier.Model(),
+			Score: verdict.Score, Label: verdict.Label, Confidence: verdict.Confidence, Reason: verdict.Reason,
+			Model: m.classifier.Model(), PromptVersion: classifier.CurrentReplyPromptVersion,
 			Phrase: helpers.NormalizeShortPhrase(p.ReplyBody),
 		}
 	}
@@ -395,7 +424,7 @@ func (m Monitor) scoreReplyPairs(ctx context.Context, pairs []db.ReplyPair, time
 
 // A negative next cursor parks an exhausted chat until the next refresh.
 func (m Monitor) backfillReplyBatch(ctx context.Context, chatID int64, limit, beforeID int) (int64, int, error) {
-	pairs, err := db.UnscoredReplies(m.db, chatID, limit, beforeID)
+	pairs, err := db.UnscoredReplies(m.db, chatID, limit, beforeID, classifier.CurrentReplyPromptVersion)
 	if err != nil || len(pairs) == 0 {
 		return 0, -1, err
 	}
@@ -406,6 +435,15 @@ func (m Monitor) backfillReplyBatch(ctx context.Context, chatID int64, limit, be
 	}
 	if err := db.SaveReplyScores(m.db, rows); err != nil {
 		return 0, 0, err
+	}
+	var parentIDs []int
+	for _, row := range rows {
+		if !slices.Contains(parentIDs, row.ParentID) {
+			parentIDs = append(parentIDs, row.ParentID)
+		}
+	}
+	if err := m.RerateParents(chatID, parentIDs); err != nil {
+		m.logger.Warnw("rerating backfilled parents failed", "chat", chatID, "error", err)
 	}
 	return int64(len(rows)), pairs[len(pairs)-1].ReplyID, nil
 }

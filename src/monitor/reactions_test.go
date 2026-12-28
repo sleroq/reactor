@@ -11,7 +11,7 @@ import (
 	"github.com/sleroq/reactor/src/db"
 )
 
-func TestSyncPaidReactions(t *testing.T) {
+func TestSyncIgnoresPaidReactions(t *testing.T) {
 	t.Chdir(t.TempDir())
 	// The complete free peer list must not require a pagination RPC.
 	m := newWatcher(t, &historyClient{})
@@ -31,27 +31,12 @@ func TestSyncPaidReactions(t *testing.T) {
 		},
 	}
 	got, _, err := m.syncReactions(t.Context(), update, msg, 1)
-	if err != nil || len(got) != 5 {
+	if err != nil || len(got) != 1 || got[0].Emoticon != "👍" {
 		t.Fatalf("sync: %+v %v", got, err)
 	}
 	saved, err := db.GetSavedReactions(m.db, 10, 7)
-	if err != nil || len(saved) != 5 {
+	if err != nil || len(saved) != 1 || saved[0].Emoticon != "👍" {
 		t.Fatalf("saved: %+v %v", saved, err)
-	}
-	want := map[int64]int{1: 8, -1_000_000_000_002: 4, -3: 2, -1_000_000_000_999: 1}
-	for _, r := range saved {
-		if r.Emoticon == "⭐" && r.PaidStars == want[r.UserID] {
-			delete(want, r.UserID)
-		}
-	}
-	if len(want) != 0 {
-		t.Fatalf("missing stars %v in %+v", want, saved)
-	}
-
-	// The same peer also sent a free reaction and positive reply; neither should reduce their paid score.
-	b := rateMessageBreakdown(saved, []db.Message{{UserID: 1, Body: "+"}}, msg, time.Time{}, scoreContext{})
-	if b.Score != 18+16+14+12 {
-		t.Fatalf("paid score: %+v", b)
 	}
 }
 
@@ -104,8 +89,10 @@ func (*previewClient) GetMessageText(context.Context, tg.InputChannel, int) (str
 }
 func (*previewClient) GetMessagesReactions(context.Context, db.Chat, []db.Message) ([]*tg.UpdateMessageReactions, error) {
 	return []*tg.UpdateMessageReactions{{MsgID: 1, Reactions: tg.MessageReactions{
-		Results: []tg.ReactionCount{{Count: 4, Reaction: &tg.ReactionPaid{}}, {Count: 2}},
+		Results: []tg.ReactionCount{{Count: 4, Reaction: &tg.ReactionPaid{}}, {Count: 4}},
 		RecentReactions: []tg.MessagePeerReaction{
+			{PeerID: &tg.PeerUser{UserID: 4}, Reaction: &tg.ReactionEmoji{Emoticon: "👍"}},
+			{PeerID: &tg.PeerUser{UserID: 5}, Reaction: &tg.ReactionEmoji{Emoticon: "👍"}},
 			{PeerID: &tg.PeerUser{UserID: 2}, Reaction: &tg.ReactionCustomEmoji{DocumentID: 42}},
 			{PeerID: &tg.PeerUser{UserID: 3}, Reaction: &tg.ReactionEmoji{Emoticon: "😭"}},
 		},
@@ -130,7 +117,7 @@ func TestExplainReactionCachesAndOfflineRatings(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []ReactionExplanation{
-		{Emoji: "⭐", PaidStars: 4, Count: 1, Points: 16, Total: 16, Source: "paid"},
+		{Emoji: "👍", Count: 2, Points: 8, Total: 16, Source: "table"},
 		{Emoji: "👤", Custom: true, DocumentID: 42, Count: 1, Points: -7, Total: -7, Source: "custom model", Reason: "mocking clown grin"},
 		{Emoji: "😭", Count: 1, Points: 6, Total: 6, Source: "context", Reason: "laughing at absurd joke"},
 	}

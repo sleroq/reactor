@@ -62,8 +62,8 @@ func seedExplanation(t *testing.T, m *Monitor) {
 	}
 
 	rows := []db.ReplyScore{
-		{ChatID: 10, ParentID: 3, MessageID: 4, Score: 9, Model: "alpha"},
-		{ChatID: 10, ParentID: 3, MessageID: 5, Score: -9, Model: "beta"},
+		{ChatID: 10, ParentID: 3, MessageID: 4, Score: 12, Model: "alpha", PromptVersion: 2, Label: "praise_strong", Confidence: "high", Reason: "clear praise"},
+		{ChatID: 10, ParentID: 3, MessageID: 5, Score: -12, Model: "beta", PromptVersion: 2, Label: "reject", Confidence: "high", Reason: "explicit rejection"},
 	}
 	for i := range 5 {
 		sample := db.ReplyScore{
@@ -130,10 +130,10 @@ func TestExplainMessageRating(t *testing.T) {
 		t.Fatalf("reactions: %+v", got.Reactions)
 	}
 	replies := []ReplyExplanation{
-		{2, 4, "очень " + strings.Repeat("я", 13) + "…", "model:alpha", 9, 2, 10},
-		{3, 5, "кринж", "model:beta", -9, -3, -10},
-		{4, 6, "сияние", "phrase", 6, 6, 0},
-		{5, 7, "кек", "regex", 8, 8, 0},
+		{2, 4, "очень " + strings.Repeat("я", 13) + "…", "model:alpha", "clear praise", 12, 6, 14},
+		{3, 5, "кринж", "model:beta", "explicit rejection", -12, -7, -14},
+		{4, 6, "сияние", "phrase", "", 6, 6, 0},
+		{5, 7, "кек", "regex", "", 8, 8, 0},
 	}
 	if !slices.Equal(got.Replies, replies) {
 		t.Fatalf("replies: %+v", got.Replies)

@@ -2,7 +2,6 @@ package helpers
 
 import (
 	"fmt"
-	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -13,15 +12,6 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/sleroq/reactor/src/db"
 )
-
-const PaidReactionEmoticon = "⭐"
-
-func PaidReactionPoints(stars int) int {
-	if stars <= 1 {
-		return 12
-	}
-	return 10 + min(8, 2+int(math.Round(2*math.Log2(float64(stars)))))
-}
 
 func IsContextDependentEmoji(emoticon string) bool {
 	switch NormalizeEmoji(emoticon) {
@@ -293,19 +283,12 @@ func AsReactions(tgReactions []tg.MessagePeerReaction, customEmoji map[int64]str
 	var reactions []db.Reaction
 	for _, tgReaction := range tgReactions {
 		sentDate := time.Unix(int64(tgReaction.Date), 0)
-		userID, err := db.SignedPeerID(tgReaction.PeerID)
-		if err != nil {
-			return nil, errors.Errorf("identifying reacting peer: %w", err)
-		}
-
 		var emoticon string
 		var documentId int64
-		var paidStars int
 
 		switch r := tgReaction.Reaction.(type) {
 		case *tg.ReactionPaid:
-			emoticon = PaidReactionEmoticon
-			paidStars = 1
+			continue
 		case *tg.ReactionEmoji:
 			emoticon = r.GetEmoticon()
 		case *tg.ReactionCustomEmoji:
@@ -315,13 +298,16 @@ func AsReactions(tgReactions []tg.MessagePeerReaction, customEmoji map[int64]str
 			return nil, fmt.Errorf("unexpected reaction type: %s", tgReaction.String())
 		}
 
+		userID, err := db.SignedPeerID(tgReaction.PeerID)
+		if err != nil {
+			return nil, errors.Errorf("identifying reacting peer: %w", err)
+		}
 		reaction := db.Reaction{
 			ChatID:     chatID,
 			MessageID:  messageID,
 			UserID:     userID,
 			Emoticon:   emoticon,
 			DocumentID: documentId,
-			PaidStars:  paidStars,
 			SentDate:   sentDate,
 			Flags:      tgReaction.Flags,
 			Big:        tgReaction.Big,

@@ -3,10 +3,11 @@ package monitor
 import (
 	"cmp"
 	"context"
-	"github.com/sleroq/reactor/src/db"
-	"github.com/sleroq/reactor/src/helpers"
 	"slices"
 	"strings"
+
+	"github.com/sleroq/reactor/src/db"
+	"github.com/sleroq/reactor/src/helpers"
 )
 
 type RatingExplanation struct {
@@ -24,26 +25,23 @@ type ReactionExplanation struct {
 	Custom               bool
 	Count, Points, Total int
 	Source, Reason       string
-	PaidStars            int
 	DocumentID           int64
 }
 
 type ReplyExplanation struct {
-	UserID             int64
-	MessageID          int
-	Snippet, Source    string
-	Points, Delta, Cap int
+	UserID                  int64
+	MessageID               int
+	Snippet, Source, Reason string
+	Points, Delta, Cap      int
 }
 
 type ratingTrace struct {
 	RatingExplanation
-	models   map[int]string
 	selected map[int64]ReplyExplanation
 }
 
 func (m Monitor) ExplainMessageRating(ctx context.Context, chatID int64, messageID int) (RatingExplanation, error) {
 	trace := ratingTrace{
-		models:   make(map[int]string),
 		selected: make(map[int64]ReplyExplanation),
 	}
 	score, threshold, err := m.messageRating(ctx, chatID, messageID, &trace)
@@ -58,23 +56,17 @@ func (m Monitor) ExplainMessageRating(ctx context.Context, chatID int64, message
 
 func (t *ratingTrace) addReaction(r db.Reaction, entry db.EmojiScoreEntry) {
 	emoji := helpers.NormalizeEmoji(r.Emoticon)
-	stars := 0
-	if isPaid(r) {
-		emoji = helpers.PaidReactionEmoticon
-		stars = max(1, r.PaidStars)
-	}
 	for i := range t.Reactions {
 		group := &t.Reactions[i]
 		if group.Emoji == emoji && group.DocumentID == r.DocumentID && group.Points == entry.Score {
 			group.Count++
-			group.PaidStars += stars
 			group.Total += entry.Score
 			return
 		}
 	}
 	group := ReactionExplanation{
 		Emoji: emoji, Custom: r.DocumentID != 0, DocumentID: r.DocumentID, Source: entry.Source, Reason: entry.Reason,
-		Count: 1, Points: entry.Score, Total: entry.Score, PaidStars: stars,
+		Count: 1, Points: entry.Score, Total: entry.Score,
 	}
 	t.Reactions = append(t.Reactions, group)
 }
@@ -87,13 +79,13 @@ func (t *ratingTrace) ignore(reply, parent db.Message) {
 	}
 }
 
-func (t *ratingTrace) selectReply(reply db.Message, points int, source string) {
+func (t *ratingTrace) selectReply(reply db.Message, points int, source, reason, model string) {
 	if source == "model" {
-		source += ":" + t.models[reply.ID]
+		source += ":" + model
 	}
 	t.selected[reply.UserID] = ReplyExplanation{
 		UserID: reply.UserID, MessageID: reply.ID,
-		Snippet: replySnippet(reply.Body), Source: source, Points: points,
+		Snippet: replySnippet(reply.Body), Source: source, Reason: reason, Points: points,
 	}
 }
 
@@ -107,10 +99,10 @@ func replySnippet(body string) string {
 	return strings.TrimSpace(string(snippet[:min(len(snippet), maxRunes-1)])) + "…"
 }
 
-func (t *ratingTrace) addReply(userID int64, delta, previous int, reacted bool) {
+func (t *ratingTrace) addReply(userID int64, delta, previous int) {
 	reply := t.selected[userID]
 	reply.Delta = delta
-	if reacted && absInt(previous+delta) == 10 {
+	if absInt(previous) > 1 && absInt(previous+delta) == combinedVoteCap {
 		reply.Cap = previous + delta
 	}
 	t.Replies = append(t.Replies, reply)

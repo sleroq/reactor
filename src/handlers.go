@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
@@ -21,9 +22,25 @@ import (
 
 func registerSourceUpdates(dispatcher tg.UpdateDispatcher, sources []tg.InputPeerChannel, database *sql.DB, cancel context.CancelCauseFunc) {
 	dispatcher.OnNewChannelMessage(func(_ context.Context, _ tg.Entities, u *tg.UpdateNewChannelMessage) error {
-		err := ChannelMessageHandler(u.Message, sources, database)
+		msg, chatID := sourceMessage(u.Message, sources)
+		if msg == nil {
+			return nil
+		}
+		_, err := db.SaveMessage(msg, chatID, database)
 		if err != nil {
 			cancel(errors.Errorf("store live message: %w", err))
+		}
+		return err
+	})
+
+	dispatcher.OnEditChannelMessage(func(_ context.Context, _ tg.Entities, u *tg.UpdateEditChannelMessage) error {
+		msg, chatID := sourceMessage(u.Message, sources)
+		if msg == nil {
+			return nil
+		}
+		err := db.UpdateMessageBody(database, db.Message{ChatID: chatID, ID: msg.ID, Body: msg.Message})
+		if err != nil {
+			cancel(errors.Errorf("store live edit: %w", err))
 		}
 		return err
 	})
@@ -38,15 +55,6 @@ func registerSourceUpdates(dispatcher tg.UpdateDispatcher, sources []tg.InputPee
 		}
 		return err
 	})
-}
-
-func ChannelMessageHandler(message tg.MessageClass, sources []tg.InputPeerChannel, database *sql.DB) error {
-	msg, chatID := sourceMessage(message, sources)
-	if msg == nil {
-		return nil
-	}
-	_, err := db.SaveMessage(msg, chatID, database)
-	return err
 }
 
 func sourceMessage(message tg.MessageClass, sources []tg.InputPeerChannel) (*tg.Message, int64) {
@@ -94,12 +102,6 @@ func (h commandHandler) handle(ctx context.Context, update tg.MessageClass, opti
 	switch command {
 	case "r", "e", "explain":
 		return h.ratingCmd(ctx, msg, p.Channel, logger, command != "r")
-	case "ql", "qla", "qlr":
-		text, err := h.quoteListCmd(ctx, msg, p.Channel, options.Env.AdminIDs, command)
-		if err != nil || len(text) == 0 {
-			return err
-		}
-		return h.bot.ReplyStyled(ctx, p.Channel.AsInputPeer(), msg.ID, text...)
 	case "help":
 		return h.bot.ReplyHelp(ctx, &tg.InputPeerChannel{
 			ChannelID:  p.Channel.ID,
@@ -107,7 +109,22 @@ func (h commandHandler) handle(ctx context.Context, update tg.MessageClass, opti
 		}, msg.ID)
 	}
 
-	return nil
+	return h.listCmd(ctx, msg, p.Channel, options.Env.AdminIDs, command)
+}
+
+func (h commandHandler) listCmd(ctx context.Context, msg *tg.Message, group *tg.Channel, admins []int64, command string) error {
+	var text []styling.StyledTextOption
+	var err error
+	switch command {
+	case "ql", "qla", "qlr":
+		text, err = h.quoteListCmd(ctx, msg, group, admins, command)
+	case "il", "ia", "ir":
+		text, err = h.ignoreListCmd(ctx, msg, group, admins, command)
+	}
+	if err != nil || len(text) == 0 {
+		return err
+	}
+	return h.bot.ReplyStyled(ctx, group.AsInputPeer(), msg.ID, text...)
 }
 
 func monitorsChannel(chats []tg.InputPeerChannel, channelID int64) bool {
@@ -151,7 +168,7 @@ func (h commandHandler) ratingCmd(ctx context.Context, msg *tg.Message, channel 
 		var rating, threshold int
 		rating, threshold, err = h.watcher.MessageRating(ctx, channel.ID, reply.ReplyToMsgID)
 		if err == nil {
-			return h.bot.ReplyRating(ctx, peer, msg.ID, rating, threshold)
+			return h.bot.ReplyStyled(ctx, peer, msg.ID, formatRating(rating, threshold))
 		}
 	}
 	if errors.Is(err, sql.ErrNoRows) {
@@ -160,9 +177,13 @@ func (h commandHandler) ratingCmd(ctx context.Context, msg *tg.Message, channel 
 	return errors.Errorf("getting message rating: %w", err)
 }
 
-func (h commandHandler) quoteListCmd(ctx context.Context, msg *tg.Message, group *tg.Channel, admins []int64, command string) ([]styling.StyledTextOption, error) {
+func isGroupAdmin(msg *tg.Message, group *tg.Channel, admins []int64) bool {
 	sender, ok := msg.FromID.(*tg.PeerUser)
-	if !group.Megagroup || !ok || !slices.Contains(admins, sender.UserID) {
+	return group.Megagroup && ok && slices.Contains(admins, sender.UserID)
+}
+
+func (h commandHandler) quoteListCmd(ctx context.Context, msg *tg.Message, group *tg.Channel, admins []int64, command string) ([]styling.StyledTextOption, error) {
+	if !isGroupAdmin(msg, group, admins) {
 		return nil, nil
 	}
 	if command != "ql" {
@@ -236,6 +257,93 @@ func (h commandHandler) quoteChannel(ctx context.Context, group *tg.Channel, pos
 	return channel
 }
 
+func (h commandHandler) ignoreListCmd(ctx context.Context, msg *tg.Message, group *tg.Channel, admins []int64, command string) ([]styling.StyledTextOption, error) {
+	if !isGroupAdmin(msg, group, admins) {
+		return nil, nil
+	}
+	if command != "il" {
+		text, err := h.updateIgnoreList(ctx, group, msg, command == "ia")
+		return []styling.StyledTextOption{styling.Plain(text)}, err
+	}
+	users, err := db.IgnoredUsers(h.database)
+	if err != nil {
+		return nil, errors.Errorf("loading ignore list: %w", err)
+	}
+	if len(users) == 0 {
+		return []styling.StyledTextOption{styling.Plain("Ignore list is empty.")}, nil
+	}
+	text := []styling.StyledTextOption{styling.Bold("Ignore list")}
+	for _, user := range users {
+		name := cmp.Or(user.Name, user.Username, "User")
+		label := styling.Plain(name)
+		if user.Username != "" {
+			label = styling.TextURL(name, "https://t.me/"+user.Username)
+		}
+		text = append(text, styling.Plain("\n- "), label, styling.Plain("  "), styling.Code(strconv.FormatInt(user.ID, 10)))
+	}
+	return text, nil
+}
+
+func (h commandHandler) updateIgnoreList(ctx context.Context, group *tg.Channel, msg *tg.Message, add bool) (string, error) {
+	user, err := h.ignoreTarget(ctx, group, msg)
+	if err != nil {
+		return "", err
+	}
+	if user.ID <= 0 {
+		return "Reply to a user or bot in this supergroup, or provide a positive numeric user ID.", nil
+	}
+	if err := db.SetUserIgnored(h.database, user, add); err != nil {
+		return "", errors.Errorf("updating ignore list: %w", err)
+	}
+	if h.watcher != nil {
+		if err := h.watcher.RerateUser(user.ID); err != nil {
+			h.logger.Warnw("Could not rerate affected posts", "user", user.ID, "error", err)
+		}
+	}
+	if add {
+		return fmt.Sprintf("User %d is now ignored for scoring.", user.ID), nil
+	}
+	return fmt.Sprintf("User %d is no longer ignored.", user.ID), nil
+}
+
+func (h commandHandler) ignoreTarget(ctx context.Context, group *tg.Channel, msg *tg.Message) (db.IgnoredUser, error) {
+	parts := strings.Fields(msg.Message)
+	if len(parts) == 2 {
+		id, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil {
+			id = 0
+		}
+		return db.IgnoredUser{ID: id}, nil
+	}
+	reply, ok := msg.ReplyTo.(*tg.MessageReplyHeader)
+	if len(parts) > 2 || !ok || reply.ReplyToMsgID == 0 || reply.ReplyToPeerID != nil {
+		return db.IgnoredUser{}, nil
+	}
+	post, err := db.GetMessage(h.database, group.ID, reply.ReplyToMsgID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return db.IgnoredUser{}, nil
+	}
+	if err != nil {
+		return db.IgnoredUser{}, errors.Errorf("loading replied-to message: %w", err)
+	}
+	return h.ignoredSender(ctx, group, post), nil
+}
+
+func (h commandHandler) ignoredSender(ctx context.Context, group *tg.Channel, post db.Message) db.IgnoredUser {
+	user := db.IgnoredUser{ID: post.UserID}
+	if user.ID <= 0 || h.bot == nil {
+		return user
+	}
+	sender, err := h.bot.MessageSender(ctx, group, post.ID, user.ID)
+	if err != nil {
+		h.logger.Warnw("Could not load sender details", "user", user.ID, "error", err)
+	} else if sender != nil {
+		user.Name = strings.TrimSpace(sender.FirstName + " " + sender.LastName)
+		user.Username = sender.Username
+	}
+	return user
+}
+
 func commandName(text, username string) string {
 	parts := strings.Fields(text)
 	if len(parts) == 0 {
@@ -246,9 +354,19 @@ func commandName(text, username string) string {
 	if addressed && (username == "" || mention != strings.ToLower(username)) {
 		return ""
 	}
+	return canonicalCommand(command)
+}
+
+func canonicalCommand(command string) string {
 	switch command {
 	case "/r", "/e", "/explain", "/help":
 		return command[1:]
+	case "/ignorelist", "/il":
+		return "il"
+	case "/ignore", "/ignoreadd", "/ia":
+		return "ia"
+	case "/unignore", "/ignoreremove", "/ir":
+		return "ir"
 	case "/quotelist", "/ql":
 		return "ql"
 	case "/quotelistadd", "/qla":

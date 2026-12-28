@@ -26,7 +26,7 @@ func TestRateBreakdown(t *testing.T) {
 	}{
 		{"custom alt fallback", db.Message{}, reactions, nil, RatingBreakdown{ReactionsPos: 17, ReactionsNeg: -16, CritiqueNeg: -16, Score: 1}},
 		{"reply only", db.Message{}, nil, replies, RatingBreakdown{PositiveReplies: 3, RepliesPos: 24, RepliesBonus: 24, Score: 24}},
-		{"upgrades and penalty", db.Message{UserID: 9, Body: "МЯУ мяу"}, reactions, replies, RatingBreakdown{ReactionsPos: 17, ReactionsNeg: -16, CritiqueNeg: -16, PositiveReplies: 3, RepliesPos: 28, RepliesBonus: 28, StopWordPenalty: -30, Score: -1}},
+		{"upgrades and penalty", db.Message{UserID: 9, Body: "МЯУ мяу"}, reactions, replies, RatingBreakdown{ReactionsPos: 17, ReactionsNeg: -16, CritiqueNeg: -16, PositiveReplies: 2, RepliesPos: 10, RepliesBonus: 10, StopWordPenalty: -30, Score: -19}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := rateMessageBreakdown(tc.r, tc.reply, tc.msg, cutoff, scoreContext{})
@@ -111,12 +111,12 @@ func TestRefreshLegacyBreakdown(t *testing.T) {
 	m := newWatcher(t, nil)
 	now := time.Now()
 	_, err := m.db.Exec(`
- INSERT INTO backfill_meta VALUES('stats:v1:10:true','done');
+ INSERT INTO backfill_meta VALUES('stats:v3:10:true','done');
  INSERT INTO messages(chatId,id,userId,sentDate,withPhoto,body,forwarded,replyTo) VALUES
  (10,1,1,datetime('now'),0,'post',1,0),(10,2,2,datetime('now'),0,'good',0,1),(10,3,3,datetime('now'),0,'bad',0,1);
- INSERT INTO reply_scores VALUES(10,2,1,8,'model',1),(10,3,1,-8,'model',1);
- INSERT INTO reactions(chatId,messageId,userId,emoticon,paidStars,sentDate,flags,big) VALUES
- (10,1,4,'🤡',0,datetime('now'),0,0),(10,1,5,'😢',0,datetime('now'),0,0),(10,1,6,'⭐',4,datetime('now'),0,0);
+ INSERT INTO reply_scores(chatId,messageId,parentId,score,model,scoredAt) VALUES(10,2,1,8,'model',1),(10,3,1,-8,'model',1);
+ INSERT INTO reactions(chatId,messageId,userId,emoticon,sentDate,flags,big) VALUES
+ (10,1,4,'🤡',datetime('now'),0,0),(10,1,5,'😢',datetime('now'),0,0),(10,1,6,'⭐',datetime('now'),0,0),(10,1,6791448319,'❤',datetime('now'),0,0);
  INSERT INTO message_ratings(chatId,messageId,category,peakScore,lastScore,lastThreshold,evaluatedAt) VALUES(10,1,'text',40,4,30,1);
  INSERT INTO forwards(chatId,messageId,destination,category,score,threshold,forwardedAt) VALUES(10,1,'channel:20','text',40,32,1);`)
 	if err != nil {
@@ -127,12 +127,34 @@ func TestRefreshLegacyBreakdown(t *testing.T) {
 	}
 	var count int
 	err = m.db.QueryRow(`SELECT count(*) FROM message_ratings r JOIN forwards f USING(chatId,messageId)
- WHERE peakScore=40 AND lastScore=4 AND lastThreshold=30 AND f.score=40 AND f.threshold=32 AND f.forwardedAt=1
+ WHERE peakScore=-12 AND lastScore=-12 AND lastThreshold=30 AND f.score=40 AND f.threshold=32 AND f.forwardedAt=1
  AND positiveReplies=1 AND negativeReplies=1 AND repliesBonus=0 AND repliesPos=8 AND repliesNeg=-8
- AND critiqueNeg=-7 AND sympathyNeg=-5 AND paidStars=4`).Scan(&count)
+ AND critiqueNeg=-7 AND sympathyNeg=-5`).Scan(&count)
 	if err != nil || count != 1 {
 		t.Fatalf("refreshed ratings: %d %v", count, err)
 	}
+}
+
+func TestRerateAlbumAndSkipUnratedParents(t *testing.T) {
+	t.Chdir(t.TempDir())
+	m := newWatcher(t, nil)
+	seedLegacyStats(t, m, time.Now())
+	rating := db.Rating{ChatID: 10, MessageID: 1, GroupedID: 1234, Category: "photo", Score: 30}
+	requireNoError(t, db.SaveRating(m.db, rating))
+	requireNoError(t, m.RerateParents(10, []int{2, 6}))
+	check := func(want int) {
+		t.Helper()
+		var count, last, peak int
+		requireNoError(t, m.db.QueryRow(`SELECT (SELECT count(*) FROM message_ratings),lastScore,peakScore
+			FROM message_ratings WHERE chatId=10 AND messageId=1`).Scan(&count, &last, &peak))
+		if count != 1 || last != want || peak != want {
+			t.Fatalf("count=%d last=%d peak=%d, want one rating at %d", count, last, peak, want)
+		}
+	}
+	check(10)
+	requireNoError(t, db.SetUserIgnored(m.db, db.IgnoredUser{ID: 1}, true))
+	requireNoError(t, m.RerateUser(1))
+	check(0)
 }
 
 func TestRatingHistoryAfterForward(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -11,6 +12,74 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/sleroq/reactor/src/db"
 )
+
+// RerateUser refreshes historical votes after an ignore-list change.
+func (m Monitor) RerateUser(userID int64) error {
+	parents, err := db.AffectedParentsForUser(m.db, userID)
+	if err != nil {
+		return err
+	}
+	for chatID, ids := range parents {
+		for batch := range slices.Chunk(ids, 200) {
+			if err := m.RerateParents(chatID, batch); err != nil {
+				return errors.Errorf("rerating chat %d: %w", chatID, err)
+			}
+		}
+	}
+	return nil
+}
+
+// RerateParents recomputes existing ratings from local data without triggering delivery.
+func (m Monitor) RerateParents(chatID int64, parentIDs []int) error {
+	canonical, err := db.RatedParentIDs(m.db, chatID, parentIDs)
+	if err != nil || len(canonical) == 0 {
+		return err
+	}
+	ids := slices.Collect(maps.Keys(canonical))
+	messages, err := db.GetMessagesByIDs(m.db, chatID, ids)
+	if err != nil {
+		return err
+	}
+	inputs, err := m.ratingInputsForParents(chatID, ids)
+	if err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	best := make(map[int]db.Rating)
+	for _, msg := range messages {
+		id := canonical[msg.ID]
+		b := inputs.breakdown(msg, time.Time{})
+		if prev, ok := best[id]; !ok || prev.Score < b.Score {
+			best[id] = db.Rating{RatingBreakdown: b, ChatID: chatID, MessageID: id,
+				GroupedID: msg.GroupedID, Category: categoryOf(msg).String(), EvaluatedAt: now}
+		}
+	}
+	return db.SaveLegacyBatch(m.db, slices.Collect(maps.Values(best)), nil, "", 0)
+}
+
+func (m Monitor) ratingInputsForParents(chatID int64, ids []int) (ratingInputs, error) {
+	scores, err := m.loadSharedScores()
+	if err != nil {
+		return ratingInputs{}, err
+	}
+	reactions, err := db.GetReactionsForParents(m.db, chatID, ids)
+	if err != nil {
+		return ratingInputs{}, err
+	}
+	replies, err := db.GetRepliesForParents(m.db, chatID, ids)
+	if err != nil {
+		return ratingInputs{}, err
+	}
+	scores.replyScores, err = db.GetReplyEntriesForParents(m.db, chatID, ids)
+	if err != nil {
+		return ratingInputs{}, err
+	}
+	contexts, err := db.GetReactionContextScoresForParents(m.db, chatID, ids)
+	if err != nil {
+		return ratingInputs{}, err
+	}
+	return indexInputs(reactions, replies, scores, contexts), nil
+}
 
 func (m Monitor) backfillLocal(ctx context.Context, now time.Time) error {
 	chats, err := db.LegacyChats(ctx, m.db)
@@ -22,7 +91,7 @@ func (m Monitor) backfillLocal(ctx context.Context, now time.Time) error {
 	}
 
 	for chat, ratings := range chats {
-		key := fmt.Sprintf("stats:v2:%d:%t", chat, ratings)
+		key := fmt.Sprintf("stats:v4:%d:%t", chat, ratings)
 		var done bool
 		if err := m.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM backfill_meta WHERE key=?)`, key).Scan(&done); err != nil {
 			return err
@@ -51,7 +120,7 @@ func (m Monitor) backfillChat(ctx context.Context, chat int64, watched bool, now
 		}
 	}
 
-	held, err := db.HeldIDs(m.db, chat)
+	required, err := db.LegacyRatingIDs(m.db, chat, watched)
 	if err != nil {
 		return err
 	}
@@ -60,11 +129,11 @@ func (m Monitor) backfillChat(ctx context.Context, chat int64, watched bool, now
 		return err
 	}
 	backfill := legacyStats{
-		watched: watched,
-		held:    held,
-		now:     now.Unix(),
-		albums:  make(map[int64]int),
-		best:    make(map[int64]int),
+		watched:  watched,
+		required: required,
+		now:      now.Unix(),
+		albums:   make(map[int64]int),
+		best:     make(map[int64]int),
 	}
 
 	after := 0
@@ -94,7 +163,7 @@ func (m Monitor) legacyInputs(chat int64, after int, scores scoreContext) ([]db.
 		return nil, ratingInputs{}, err
 	}
 	last := messages[len(messages)-1].ID
-	scores.replyScores, err = db.GetReplyScoresForRange(m.db, chat, after, last)
+	scores.replyScores, err = db.GetReplyEntriesForRange(m.db, chat, after, last)
 	if err != nil {
 		return nil, ratingInputs{}, err
 	}
@@ -106,12 +175,12 @@ func (m Monitor) legacyInputs(chat int64, after int, scores scoreContext) ([]db.
 }
 
 type legacyStats struct {
-	watched bool
-	held    map[int]bool
-	albums  map[int64]int
-	best    map[int64]int
-	now     int64
-	samples []matureSample
+	watched  bool
+	required map[int]bool
+	albums   map[int64]int
+	best     map[int64]int
+	now      int64
+	samples  []matureSample
 }
 
 func (s *legacyStats) evaluateBatch(messages []db.Message, inputs ratingInputs, maturity time.Duration) ([]db.Rating, []db.Rating) {
@@ -129,7 +198,7 @@ func (s *legacyStats) evaluateBatch(messages []db.Message, inputs ratingInputs, 
 			s.samples = append(s.samples, inputs.mature(msg, maturity))
 		}
 
-		if !s.shouldRate(msg, inputs) {
+		if !s.shouldRate(msg, id, inputs) {
 			continue
 		}
 		b := inputs.breakdown(msg, time.Time{})
@@ -138,21 +207,21 @@ func (s *legacyStats) evaluateBatch(messages []db.Message, inputs ratingInputs, 
 		if msg.Forwarded {
 			forwards = append(forwards, row)
 		}
-		if s.watched && s.recordBest(msg.GroupedID, b.Score) {
+		if (s.watched || s.required[id]) && s.recordBest(msg.GroupedID, b.Score) {
 			ratings = append(ratings, row)
 		}
 	}
 	return ratings, forwards
 }
 
-func (s *legacyStats) shouldRate(msg db.Message, inputs ratingInputs) bool {
-	if msg.Forwarded {
+func (s *legacyStats) shouldRate(msg db.Message, id int, inputs ratingInputs) bool {
+	if msg.Forwarded || s.required[id] || s.required[msg.ID] {
 		return true
 	}
 	if !s.watched {
 		return false
 	}
-	return s.held[msg.ID] || len(inputs.reactions[msg.ID]) > 0 ||
+	return len(inputs.reactions[msg.ID]) > 0 ||
 		len(inputs.replies[msg.ID]) > 0 || stopWordPattern.MatchString(msg.Body)
 }
 

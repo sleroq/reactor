@@ -131,8 +131,8 @@ func DueRatings(db *sql.DB, chat int64, now, cutoff time.Time, recent bool) ([]M
 	return scanMessageRows(rows, true)
 }
 
-// A deleted reply replaces the parent's queue row. Don't let an older
-// in-flight rating postpone or cancel that new pass.
+// Edits and deletions replace affected queue rows. Don't let an older
+// in-flight rating postpone or cancel a new pass.
 func FinishRating(db *sql.DB, msg Message, next time.Time) error {
 	if next.IsZero() {
 		_, err := db.Exec(`DELETE FROM rating_queue WHERE chatId=? AND messageId=? AND (?3=0 OR rowid=?3)`,

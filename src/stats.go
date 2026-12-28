@@ -210,7 +210,7 @@ SELECT json_object(
    AND i.messageId IN (SELECT messageId FROM candidates) THEN 'true' ELSE 'false' END),
  'closerId',CASE WHEN f.messageId IS NOT NULL THEN s.closerId END,'scoutIds',json(s.scoutIds),
  'reactionsPos',coalesce(r.reactionsPos,0),'reactionsNeg',coalesce(r.reactionsNeg,0),
- 'critiqueNeg',coalesce(r.critiqueNeg,0),'sympathyNeg',coalesce(r.sympathyNeg,0),'paidStars',coalesce(r.paidStars,0),
+ 'critiqueNeg',coalesce(r.critiqueNeg,0),'sympathyNeg',coalesce(r.sympathyNeg,0),
  'positiveReplies',coalesce(r.positiveReplies,0),'negativeReplies',coalesce(r.negativeReplies,0),
  'repliesPos',coalesce(r.repliesPos,0),'repliesNeg',coalesce(r.repliesNeg,0),'repliesBonus',coalesce(r.repliesBonus,0),
  'stopWordPenalty',coalesce(r.stopWordPenalty,0),

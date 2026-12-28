@@ -20,11 +20,46 @@ func TestOpposingStrongestReplies(t *testing.T) {
 		{ID: 1, UserID: 10, Body: "good"}, {ID: 2, UserID: 11, Body: "bad"},
 		{ID: 3, UserID: 11, Body: "weaker"}, {ID: 4, UserID: 12, Body: "discussion"},
 	}
-	scores := scoreContext{replyScores: map[int]int{1: 8, 2: -8, 3: 5, 4: 0}}
+	scores := scoreContext{replyScores: map[int]db.ReplyScoreEntry{1: {Score: 12}, 2: {Score: -12}, 3: {Score: 6}, 4: {}}}
 	got := rateMessageBreakdown(nil, replies, db.Message{}, time.Time{}, scores)
-	want := RatingBreakdown{PositiveReplies: 1, NegativeReplies: 1, RepliesPos: 8, RepliesNeg: -8}
+	want := RatingBreakdown{PositiveReplies: 1, NegativeReplies: 1, RepliesPos: 12, RepliesNeg: -12}
 	if got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestReactionAndReply(t *testing.T) {
+	for _, tc := range []struct {
+		emoji, label    string
+		score, pos, neg int
+	}{
+		{"❤", "reject", 9, 0, 0},
+		{"👎", "praise_strong", -8, 0, 0},
+		{"❤", "praise_strong", 14, 5, 0},
+		{"👎", "reject", -14, 0, -6},
+		{"👀", "reject", -11, 0, -12},
+		{"🤨", "praise_strong", 11, 12, 0},
+	} {
+		t.Run(tc.emoji+tc.label, func(t *testing.T) {
+			reactions := []db.Reaction{{UserID: 1, Emoticon: tc.emoji}}
+			replies := []db.Message{{ID: 2, UserID: 1, Body: "reply"}}
+			scores := scoreContext{replyScores: map[int]db.ReplyScoreEntry{
+				2: {Score: 0, Label: tc.label, Confidence: "high", PromptVersion: 2},
+			}}
+			got := rateMessageBreakdown(reactions, replies, db.Message{ID: 715332}, time.Time{}, scores)
+			if got.Score != tc.score || got.RepliesPos != tc.pos || got.RepliesNeg != tc.neg ||
+				(got.PositiveReplies == 1) != (tc.pos > 0) || (got.NegativeReplies == 1) != (tc.neg < 0) {
+				t.Fatalf("unexpected combined vote: %+v", got)
+			}
+		})
+	}
+}
+
+func TestLegacyMildReplyOverridesFallback(t *testing.T) {
+	reply := db.Message{ID: 2, UserID: 1, Body: "+"}
+	scores := scoreContext{replyScores: map[int]db.ReplyScoreEntry{2: {Score: -4, PromptVersion: 1}}}
+	if points, source, _ := resolveReplyPoints(reply, db.Message{}, scores); points != 0 || source != "model" {
+		t.Fatalf("legacy reply = %d (%s)", points, source)
 	}
 }
 
@@ -32,14 +67,14 @@ func TestReactionBreakdown(t *testing.T) {
 	reactions := []db.Reaction{
 		{UserID: 1, Emoticon: "🤡"}, {UserID: 2, Emoticon: "💩"}, {UserID: 3, Emoticon: "👎"},
 		{UserID: 4, Emoticon: "😢"}, {UserID: 5, Emoticon: "😭"}, {UserID: 6, Emoticon: "🤨"},
-		{UserID: 7, Emoticon: "👎"}, {UserID: 7, PaidStars: 4}, {UserID: 8, PaidStars: 1},
+		{UserID: 7, Emoticon: "👍"}, {UserID: 7, Emoticon: "👎"},
 	}
 	scores := scoreContext{contextScores: map[string]db.EmojiScoreEntry{"😭": {Score: -3}}}
 	got := rateMessageBreakdown(reactions, nil, db.Message{}, time.Time{}, scores)
 	want := RatingBreakdown{
-		ReactionsPos: 28, ReactionsNeg: -33,
+		ReactionsPos: 8, ReactionsNeg: -33,
 		CritiqueNeg: -24, SympathyNeg: -8,
-		PaidStars: 5, Score: -5,
+		Score: -25,
 	}
 	if got != want {
 		t.Fatalf("got %+v, want %+v", got, want)

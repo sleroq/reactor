@@ -3,8 +3,6 @@ package bot
 import (
 	"context"
 	_ "embed"
-	"fmt"
-	"strconv"
 
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/telegram/message"
@@ -29,19 +27,6 @@ func (b *Bot) ReplyToPeer(ctx context.Context, peer tg.InputPeerClass, replyID i
 	_, err := sender.To(peer).CloneBuilder().Reply(replyID).Text(ctx, text)
 	if err != nil {
 		return errors.Errorf("sending reply: %w", err)
-	}
-	return nil
-}
-
-func (b *Bot) ReplyRating(ctx context.Context, peer tg.InputPeerClass, replyID, current, threshold int) error {
-	sender := message.NewSender(b.api)
-	_, err := sender.To(peer).CloneBuilder().Reply(replyID).StyledText(
-		ctx,
-		styling.Bold(strconv.Itoa(current)),
-		styling.Plain(fmt.Sprintf(" / %d", threshold)),
-	)
-	if err != nil {
-		return errors.Errorf("sending rating reply: %w", err)
 	}
 	return nil
 }

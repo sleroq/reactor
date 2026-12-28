@@ -13,7 +13,7 @@ func TestBackfillThresholdTimes(t *testing.T) {
 	// The previous stats migration has already run. These reactions all arrived
 	// before polling except the final one, which was added after delivery.
 	_, err := m.db.Exec(`
- INSERT INTO backfill_meta VALUES('stats:v2:10:true','done');
+ INSERT INTO backfill_meta VALUES('stats:v4:10:true','done');
  INSERT INTO messages(chatId,id,userId,sentDate,withPhoto,body,forwarded,replyTo)
  SELECT 10,value,1,datetime(100,'unixepoch'),0,'post',1,0 FROM json_each('[1,2,3,4,5,6]');
  INSERT INTO forwards(chatId,messageId,destination,category,score,threshold,forwardedAt)

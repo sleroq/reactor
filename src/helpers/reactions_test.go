@@ -45,15 +45,10 @@ func TestReactionPositivityNormalizesVariationSelector(t *testing.T) {
 	}
 }
 
-func TestPaidReaction(t *testing.T) {
-	for stars, want := range map[int]int{-1: 12, 0: 12, 1: 12, 2: 14, 3: 15, 4: 16, 6: 17, 8: 18, 100000: 18} {
-		if got := PaidReactionPoints(stars); got != want {
-			t.Errorf("%d stars: got %d want %d", stars, got, want)
-		}
-	}
-	paid := tg.MessagePeerReaction{PeerID: &tg.PeerUser{UserID: 1}, Reaction: &tg.ReactionPaid{}}
+func TestIgnorePaidReaction(t *testing.T) {
+	paid := tg.MessagePeerReaction{Reaction: &tg.ReactionPaid{}}
 	got, err := AsReactions([]tg.MessagePeerReaction{paid}, nil, 10, 1)
-	if err != nil || len(got) != 1 || got[0].Emoticon != "⭐" || got[0].PaidStars != 1 {
+	if err != nil || len(got) != 0 {
 		t.Fatalf("paid reaction: %+v, %v", got, err)
 	}
 }

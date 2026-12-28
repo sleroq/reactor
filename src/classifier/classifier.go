@@ -11,6 +11,7 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,9 +30,21 @@ const (
 	DefaultSessionID        = "ses_reactor"
 	DefaultBatchSize        = 10
 
-	minRatedAbsScore    = 3
+	CurrentReplyPromptVersion = 2
+
+	LabelPraiseStrong = "praise_strong"
+	LabelPraise       = "praise"
+	LabelEngaged      = "engaged"
+	LabelNeutral      = "neutral"
+	LabelReject       = "reject"
+
+	ConfidenceHigh   = "high"
+	ConfidenceMedium = "medium"
+	ConfidenceLow    = "low"
+
 	systemOneMinRatingP = 0.75
 	systemOneMinConf    = 0.40
+	systemOneHighConf   = 0.75
 	maxParentRunes      = 350
 	maxReplyRunes       = 350
 )
@@ -53,6 +66,31 @@ type ReplyInput struct {
 	ParentPhoto bool
 	ParentFwd   bool
 	ReplyBody   string
+}
+
+type ReplyVerdict struct {
+	Label      string
+	Confidence string
+	Reason     string
+	Score      int
+}
+
+func ScoreReplyVerdict(label, confidence string) int {
+	confidence = strings.ToLower(strings.TrimSpace(confidence))
+	if confidence != ConfidenceHigh && confidence != ConfidenceMedium {
+		return 0
+	}
+	switch strings.ToLower(strings.TrimSpace(label)) {
+	case LabelPraiseStrong:
+		return 12
+	case LabelPraise:
+		return 6
+	case LabelReject:
+		if confidence == ConfidenceHigh {
+			return -12
+		}
+	}
+	return 0
 }
 
 type ReactionContextInput struct {
@@ -100,16 +138,12 @@ func (c *Client) Model() string {
 	return c.cfg.Model
 }
 
-// ScoreReplies classifies each reply into an integer score in [-9, 9], where 0
-// means the reply is regular discussion/neutral rather than a rating of the post.
-func (c *Client) ScoreReplies(ctx context.Context, inputs []ReplyInput) (map[int]int, error) {
-	if len(inputs) == 0 {
-		return map[int]int{}, nil
-	}
+// ScoreReplies classifies each reply's stance toward its parent post.
+func (c *Client) ScoreReplies(ctx context.Context, inputs []ReplyInput) (map[int]ReplyVerdict, error) {
 	if c.cfg.API == APISystemOne {
 		return c.scoreRepliesSystemOne(ctx, inputs)
 	}
-	out := make(map[int]int, len(inputs))
+	out := make(map[int]ReplyVerdict, len(inputs))
 	for start := 0; start < len(inputs); start += c.cfg.BatchSize {
 		end := min(start+c.cfg.BatchSize, len(inputs))
 		part, err := c.scoreRepliesChatBatch(ctx, inputs[start:end])
@@ -233,9 +267,10 @@ type chatResponse struct {
 
 type chatBatchPayload struct {
 	Items []struct {
-		ID       int     `json:"id"`
-		IsRating bool    `json:"is_rating"`
-		Score    float64 `json:"score"`
+		ID         int    `json:"id"`
+		Reason     string `json:"reason"`
+		Label      string `json:"label"`
+		Confidence string `json:"confidence"`
 	} `json:"items"`
 }
 
@@ -244,7 +279,7 @@ type chatEmojiPayload struct {
 	Reason string   `json:"reason"`
 }
 
-func (c *Client) scoreRepliesChatBatch(ctx context.Context, batch []ReplyInput) (map[int]int, error) {
+func (c *Client) scoreRepliesChatBatch(ctx context.Context, batch []ReplyInput) (map[int]ReplyVerdict, error) {
 	var b strings.Builder
 	for i, in := range batch {
 		if i > 0 {
@@ -252,14 +287,18 @@ func (c *Client) scoreRepliesChatBatch(ctx context.Context, batch []ReplyInput) 
 		}
 		fmt.Fprintf(&b, "ID=%d\n%s", in.ID, formatReplyState(in))
 	}
-	maxTokens := max(120, len(batch)*60)
+	maxTokens := max(200, len(batch)*95)
 	if c.cfg.ReasoningEffort == "" {
-		maxTokens = max(600, len(batch)*250)
+		maxTokens = max(750, len(batch)*280)
 	}
 	content, err := c.callChat(ctx, replyBatchSystemPrompt, b.String(), maxTokens)
 	if err != nil {
 		return nil, err
 	}
+	return parseReplyBatch(content, batch)
+}
+
+func parseReplyBatch(content string, batch []ReplyInput) (map[int]ReplyVerdict, error) {
 	rawJSON, err := extractJSONObject(content)
 	if err != nil {
 		return nil, errors.Errorf("%w: extracting reply batch json: %v", ErrInvalidResponse, err)
@@ -268,17 +307,30 @@ func (c *Client) scoreRepliesChatBatch(ctx context.Context, batch []ReplyInput) 
 	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
 		return nil, errors.Errorf("%w: decoding reply batch json: %v", ErrInvalidResponse, err)
 	}
-	byID := make(map[int]int, len(parsed.Items))
+	byID := make(map[int]ReplyVerdict, len(parsed.Items))
 	for _, item := range parsed.Items {
-		byID[item.ID] = normalizeReplyScore(item.IsRating, item.Score)
+		label := strings.ToLower(strings.TrimSpace(item.Label))
+		switch label {
+		case LabelPraiseStrong, LabelPraise, LabelEngaged, LabelNeutral, LabelReject:
+		default:
+			return nil, errors.Errorf("%w: unknown label %q for reply id %d", ErrInvalidResponse, item.Label, item.ID)
+		}
+		confidence := strings.ToLower(strings.TrimSpace(item.Confidence))
+		if confidence != ConfidenceHigh && confidence != ConfidenceMedium {
+			confidence = ConfidenceLow
+		}
+		byID[item.ID] = ReplyVerdict{
+			Label: label, Confidence: confidence, Reason: strings.TrimSpace(item.Reason),
+			Score: ScoreReplyVerdict(label, confidence),
+		}
 	}
-	out := make(map[int]int, len(batch))
+	out := make(map[int]ReplyVerdict, len(batch))
 	for _, in := range batch {
-		score, ok := byID[in.ID]
+		verdict, ok := byID[in.ID]
 		if !ok {
 			return nil, errors.Errorf("%w: classifier omitted reply id %d", ErrInvalidResponse, in.ID)
 		}
-		out[in.ID] = score
+		out[in.ID] = verdict
 	}
 	return out, nil
 }
@@ -351,8 +403,8 @@ type systemOneAnswer struct {
 	Confidence float64 `json:"confidence"`
 }
 
-func (c *Client) scoreRepliesSystemOne(ctx context.Context, inputs []ReplyInput) (map[int]int, error) {
-	out := make(map[int]int, len(inputs))
+func (c *Client) scoreRepliesSystemOne(ctx context.Context, inputs []ReplyInput) (map[int]ReplyVerdict, error) {
+	out := make(map[int]ReplyVerdict, len(inputs))
 	for _, in := range inputs {
 		reqBody := systemOneRequest{
 			Model: c.cfg.Model,
@@ -378,14 +430,30 @@ func (c *Client) scoreRepliesSystemOne(ctx context.Context, inputs []ReplyInput)
 		if !okR || !okS {
 			return nil, errors.New("incomplete systemone reply response")
 		}
-		pts := (scoreAns.Score - 2.0) * 4.5
-		if ratingAns.Noul >= systemOneMinRatingP && scoreAns.Confidence >= systemOneMinConf {
-			out[in.ID] = normalizeReplyScore(true, pts)
-		} else {
-			out[in.ID] = 0
-		}
+		out[in.ID] = systemOneReplyVerdict(ratingAns.Noul, scoreAns)
 	}
 	return out, nil
+}
+
+func systemOneReplyVerdict(ratingP float64, intensity systemOneAnswer) ReplyVerdict {
+	if ratingP < systemOneMinRatingP || intensity.Confidence < systemOneMinConf {
+		return ReplyVerdict{Label: LabelNeutral, Confidence: ConfidenceLow}
+	}
+	confidence := ConfidenceMedium
+	if intensity.Confidence >= systemOneHighConf {
+		confidence = ConfidenceHigh
+	}
+	score := math.Round((intensity.Score - 2) * 4.5)
+	label := LabelNeutral
+	switch {
+	case score >= 7:
+		label = LabelPraiseStrong
+	case score >= 3:
+		label = LabelPraise
+	case score <= -7 && confidence == ConfidenceHigh:
+		label = LabelReject
+	}
+	return ReplyVerdict{Label: label, Confidence: confidence, Score: ScoreReplyVerdict(label, confidence)}
 }
 
 func (c *Client) scoreEmojiSystemOne(ctx context.Context, state, instruction string, criteria []string) (int, error) {
@@ -409,6 +477,16 @@ func (c *Client) scoreEmojiSystemOne(ctx context.Context, state, instruction str
 		return 0, errors.New("missing score in systemone emoji response")
 	}
 	return clampInt(int(math.Round((ans.Score-2.0)*5.0)), -10, 10), nil
+}
+
+type RateLimitError struct {
+	StatusCode int
+	RetryAfter time.Duration
+	Message    string
+}
+
+func (e *RateLimitError) Error() string {
+	return fmt.Sprintf("classifier http %d: %s", e.StatusCode, e.Message)
 }
 
 func (c *Client) postJSON(ctx context.Context, url string, payload any, out any) error {
@@ -439,8 +517,13 @@ func (c *Client) postJSON(ctx context.Context, url string, payload any, out any)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := strings.TrimSpace(string(respBody))
-		if len(msg) > 250 {
-			msg = msg[:250]
+		msg = msg[:min(len(msg), 250)]
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return &RateLimitError{
+				StatusCode: resp.StatusCode,
+				RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+				Message:    msg,
+			}
 		}
 		return errors.Errorf("classifier http %d: %s", resp.StatusCode, msg)
 	}
@@ -450,15 +533,15 @@ func (c *Client) postJSON(ctx context.Context, url string, payload any, out any)
 	return nil
 }
 
-func normalizeReplyScore(isRating bool, raw float64) int {
-	if !isRating {
-		return 0
+func parseRetryAfter(value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil && seconds <= math.MaxInt64/uint64(time.Second) {
+		return time.Duration(seconds) * time.Second
 	}
-	score := clampInt(int(math.Round(raw)), -9, 9)
-	if score > -minRatedAbsScore && score < minRatedAbsScore {
-		return 0
+	if date, err := http.ParseTime(value); err == nil {
+		return max(0, time.Until(date))
 	}
-	return score
+	return 0
 }
 
 func clampInt(v, low, high int) int {

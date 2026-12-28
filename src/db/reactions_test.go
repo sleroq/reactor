@@ -21,14 +21,14 @@ func reactionDatabase(t *testing.T) *sql.DB {
 	return database
 }
 
-func TestPaidStarsMigration(t *testing.T) {
+func TestIgnoreLegacyPaidReactions(t *testing.T) {
 	t.Chdir(t.TempDir())
 	old, err := sql.Open("sqlite3", "reactor.db")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = old.Exec(`CREATE TABLE reactions (chatId INTEGER, messageId INTEGER, userId INTEGER, emoticon TEXT, documentId INTEGER, sentDate DATETIME, flags INTEGER, big INTEGER);
- INSERT INTO reactions VALUES (10,1,2,'👍',0,CURRENT_TIMESTAMP,0,0)`)
+	_, err = old.Exec(`CREATE TABLE reactions (chatId INTEGER, messageId INTEGER, userId INTEGER, emoticon TEXT, documentId INTEGER, sentDate DATETIME, flags INTEGER, big INTEGER, paidStars INTEGER NOT NULL DEFAULT 0);
+ INSERT INTO reactions VALUES (10,1,2,'⭐',0,CURRENT_TIMESTAMP,0,0,4),(10,1,2,'👍',0,CURRENT_TIMESTAMP,0,0,0)`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +41,7 @@ func TestPaidStarsMigration(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := GetSavedReactions(database, 10, 1)
-		if err != nil || len(got) != 1 || got[0].PaidStars != 0 {
+		if err != nil || len(got) != 1 || got[0].Emoticon != "👍" {
 			t.Fatalf("pass %d: %+v %v", i, got, err)
 		}
 		if err := database.Close(); err != nil {

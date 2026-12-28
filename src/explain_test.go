@@ -90,33 +90,31 @@ func TestReplyLinks(t *testing.T) {
 }
 
 func TestFormatExplanation(t *testing.T) {
-	x := monitor.RatingExplanation{Score: 18, Threshold: 20, Category: "photo",
+	x := monitor.RatingExplanation{Score: 3, Threshold: 20, Category: "photo",
 		Reactions: []monitor.ReactionExplanation{
 			{Emoji: "👍", Count: 1, Total: 8, Source: "table"},
 			{Emoji: "👎", Count: 1, Total: -8, Source: "table"},
-			{Emoji: "⭐", Count: 1, PaidStars: 4, Total: 16, Source: "paid"},
 			{Emoji: "👤", Custom: true, Count: 1, Total: -7, Source: "custom model", Reason: "custom model: mocking clown grin"},
 			{Emoji: "😭", Count: 2, Total: 12, Source: "context", Reason: "context: laughing at\nabsurd joke"},
 		},
 		Replies: []monitor.ReplyExplanation{
-			{Snippet: "инсейн", Source: "model:hy4-flash", Points: 9, Delta: 2, Cap: 10},
-			{Snippet: "кринж", Source: "model:beta", Points: -9, Delta: -9},
+			{Snippet: "инсейн", Source: "model:hy4-flash", Points: 12, Delta: 6, Cap: 14, Reason: "  clear\npraise "},
+			{Snippet: "кринж", Source: "model:beta", Points: -12, Delta: -12, Reason: "explicit rejection"},
 			{Snippet: "nice", Source: "model", Points: 3, Delta: 3},
 			{Snippet: "ok", Points: 1, Delta: 1},
 		},
 	}
-	checkExplanation(t, x, `18 / 20 - photo
+	checkExplanation(t, x, `3 / 21 - photo
 
-Reactions +21
-- ⭐×4 +16 — paid
+Reactions +5
 - 👤×1 -7 — mocking clown grin
 - 😭×2 +12 — laughing at absurd joke
 - 👍×1 +8
-- +1 more
+- 👎×1 -8
 
-Replies -3
-- “инсейн” +9 → +2 (cap +10)
-- “кринж” -9
+Replies -2
+- “инсейн” +12 → +6 (cap +14) — clear praise
+- “кринж” -12 — explicit rejection
 - “nice” +3
 - “ok” +1`)
 }
@@ -131,13 +129,13 @@ func TestFormatExplanationWithStopWords(t *testing.T) {
 			{Emoji: "✨", Count: 1, Total: 2, Source: "fallback"},
 		},
 		Replies: []monitor.ReplyExplanation{
-			{Snippet: "кек", Source: "regex", Points: 8, Delta: 2, Cap: 10},
+			{Snippet: "кек", Source: "regex", Points: 8, Delta: 2},
 			{Snippet: "сияние", Source: "phrase", Points: 6, Delta: 6},
-			{Snippet: "wow", Source: "model:alpha", Points: 2, Delta: 2, Cap: 10},
+			{Snippet: "wow", Source: "model:alpha", Points: 2, Delta: 2},
 			{Snippet: "hidden", Points: 1, Delta: 1},
 		},
 	}
-	checkExplanation(t, x, `1 / 15 - text
+	checkExplanation(t, x, `1 / 16 - text
 
 Reactions 0
 - ❌×1 -7 (custom)
@@ -146,9 +144,9 @@ Reactions 0
 - ✨×1 +2 (fallback)
 
 Replies +11 (2 neutral, 1 self, showing 3/4)
-- “кек” +8 → +2 (cap +10, regex)
+- “кек” +8 → +2 (regex)
 - “сияние” +6 (phrase)
-- “wow” +2 → +2 (cap +10)
+- “wow” +2
 
 Stop words -10 (×1)`)
 }

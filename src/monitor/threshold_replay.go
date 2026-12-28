@@ -15,10 +15,6 @@ func thresholdReachedAt(msg db.Message, reactions []db.Reaction, replies []db.Me
 	}
 	seconds := make([]int64, 0, len(reactions)+len(replies))
 	for _, r := range reactions {
-		// Paid reactions use a synthetic message-time timestamp.
-		if isPaid(r) {
-			return 0
-		}
 		seconds = append(seconds, r.SentDate.Unix())
 	}
 	for _, reply := range replies {

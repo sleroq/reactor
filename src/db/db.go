@@ -149,9 +149,9 @@ func SaveMessage(msg *tg.Message, chatID int64, db *sql.DB) (Message, error) {
 func UpdateMessageBody(db *sql.DB, msg Message) error {
 	_, err := db.Exec(`
 		update messages
-		set body = :body
-		where id = :id
-		and chatId = :chatID
+		set body = :body, updatedAt = datetime('now')
+		where id = :id and chatId = :chatID and body != :body
+		and not exists (select 1 from deleted_messages where chatId = :chatID and messageId = :id)
 	`, msg.Body, msg.ID, msg.ChatID)
 
 	if err != nil {
@@ -169,10 +169,10 @@ func insertReaction(db interface {
 	Exec(string, ...any) (sql.Result, error)
 }, reaction Reaction) error {
 	_, err := db.Exec(`
-		insert into reactions (chatId, messageId, userId, emoticon, documentId, sentDate, flags, big, paidStars)
- values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		insert into reactions (chatId, messageId, userId, emoticon, documentId, sentDate, flags, big)
+ values (?, ?, ?, ?, ?, ?, ?, ?)`,
 		reaction.ChatID, reaction.MessageID, reaction.UserID, reaction.Emoticon, reaction.DocumentID,
-		reaction.SentDate, reaction.Flags, reaction.Big, reaction.PaidStars,
+		reaction.SentDate, reaction.Flags, reaction.Big,
 	)
 
 	if err != nil {
@@ -270,6 +270,33 @@ func GetReplies(db *sql.DB, chatID int64, replyTo int) ([]Message, error) {
 	return ScanMessageRows(msgRows)
 }
 
+// A single JSON parameter avoids SQLite's bind limit for large sets of parent IDs.
+func queryMessageIDs(db *sql.DB, query string, chatID int64, ids []int) (*sql.Rows, error) {
+	batch, err := json.Marshal(ids)
+	if err != nil {
+		return nil, errors.Errorf("encoding message IDs: %w", err)
+	}
+	return db.Query(query, chatID, string(batch))
+}
+
+func GetMessagesByIDs(database *sql.DB, chatID int64, ids []int) ([]Message, error) {
+	const query = `SELECT * FROM live_messages WHERE chatId=? AND id IN (SELECT value FROM json_each(?)) ORDER BY id`
+	rows, err := queryMessageIDs(database, query, chatID, ids)
+	if err != nil {
+		return nil, errors.Errorf("querying messages by ID: %w", err)
+	}
+	return ScanMessageRows(rows)
+}
+
+func GetRepliesForParents(database *sql.DB, chatID int64, parentIDs []int) ([]Message, error) {
+	const query = `SELECT * FROM live_messages WHERE chatId=? AND replyTo IN (SELECT value FROM json_each(?))`
+	rows, err := queryMessageIDs(database, query, chatID, parentIDs)
+	if err != nil {
+		return nil, errors.Errorf("querying replies for parents: %w", err)
+	}
+	return ScanMessageRows(rows)
+}
+
 func GetMessagesBetween(db *sql.DB, chatID int64, start, end time.Time) ([]Message, error) {
 	msgRows, err := db.Query(`
 		select * from live_messages
@@ -284,8 +311,11 @@ func GetMessagesBetween(db *sql.DB, chatID int64, start, end time.Time) ([]Messa
 	return ScanMessageRows(msgRows)
 }
 
+// Older databases stored paid reactions as plain stars. Keep custom emoji with a star fallback.
+const sourceReaction = `(r.emoticon IS NOT '⭐' OR r.documentId != 0)`
+
 const selectReactions = `SELECT r.chatId, r.messageId, r.userId, coalesce(r.emoticon,''), coalesce(r.documentId,0),
- r.sentDate, r.flags, r.big, r.paidStars FROM reactions r `
+ r.sentDate, r.flags, r.big FROM reactions r `
 
 func GetReactionsForMessagesBetween(db *sql.DB, chatID int64, start, end time.Time) ([]Reaction, error) {
 	rows, err := db.Query(selectReactions+`
@@ -293,9 +323,19 @@ func GetReactionsForMessagesBetween(db *sql.DB, chatID int64, start, end time.Ti
 		where m.chatId = :chatID
 			and m.sentDate >= :startDate
 			and m.sentDate <= :endDate
+			and `+sourceReaction+`
 	`, chatID, start, end)
 	if err != nil {
 		return nil, errors.Errorf("querying reactions in message date range: %w", err)
+	}
+	return scanReactions(rows)
+}
+
+func GetReactionsForParents(database *sql.DB, chatID int64, parentIDs []int) ([]Reaction, error) {
+	const query = selectReactions + `WHERE r.chatId=? AND r.messageId IN (SELECT value FROM json_each(?)) AND ` + sourceReaction
+	rows, err := queryMessageIDs(database, query, chatID, parentIDs)
+	if err != nil {
+		return nil, errors.Errorf("querying reactions for parents: %w", err)
 	}
 	return scanReactions(rows)
 }
@@ -315,7 +355,6 @@ func scanReactions(rows *sql.Rows) ([]Reaction, error) {
 			&reaction.SentDate,
 			&reaction.Flags,
 			&reaction.Big,
-			&reaction.PaidStars,
 		); err != nil {
 			return nil, errors.Errorf("scanning reaction in message date range: %w", err)
 		}
@@ -345,7 +384,7 @@ func GetRepliesForMessagesBetween(db *sql.DB, chatID int64, start, end time.Time
 func GetSavedReactions(db *sql.DB, chatID int64, messageID int) ([]Reaction, error) {
 	rows, err := db.Query(selectReactions+`
 		where chatId = :chatID
-		    and messageId = :messageID
+		    and messageId = :messageID and `+sourceReaction+`
 	`, chatID, messageID)
 	if err != nil {
 		return nil, errors.Errorf("querying reactions for message: %w", err)
@@ -413,7 +452,6 @@ type Reaction struct {
 	UserID     int64
 	Emoticon   string
 	DocumentID int64
-	PaidStars  int
 	SentDate   time.Time
 	Flags      bin.Fields
 	Big        bool
@@ -515,7 +553,37 @@ func setupSchema(db *sql.DB) error {
 	if err := setupScores(db); err != nil {
 		return errors.Errorf("creating score tables: %w", err)
 	}
+	if err := setupIgnoredUsers(db); err != nil {
+		return errors.Errorf("setting up ignored users: %w", err)
+	}
 	return setupDeletions(db)
+}
+
+func runBackfillOnce(db *sql.DB, key string, apply func(*sql.Tx) error) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return errors.Errorf("starting %s: %w", key, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(`INSERT INTO backfill_meta(key,value) VALUES(?,'done') ON CONFLICT(key) DO NOTHING`, key)
+	if err != nil {
+		return errors.Errorf("marking %s: %w", key, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return errors.Errorf("checking %s: %w", key, err)
+	}
+	if n == 0 {
+		return nil
+	}
+	if err := apply(tx); err != nil {
+		return errors.Errorf("applying %s: %w", key, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return errors.Errorf("committing %s: %w", key, err)
+	}
+	return nil
 }
 
 func setupReactions(db *sql.DB) error {
@@ -529,7 +597,6 @@ func setupReactions(db *sql.DB) error {
 			sentDate datetime not null,
 			flags integer not null,
 			big integer not null,
-			paidStars integer not null default 0,
 			foreign key(messageId, chatId) references messages(id, chatId)
 		);
 		create index if not exists reactions_chat_message
@@ -538,21 +605,7 @@ func setupReactions(db *sql.DB) error {
 	if err != nil {
 		return errors.Errorf("creating reactions table and index: %w", err)
 	}
-	if err = migratePaidStars(db); err != nil {
-		return errors.Errorf("migrating paid reactions: %w", err)
-	}
 	return nil
-}
-
-func migratePaidStars(db *sql.DB) error {
-	var exists bool
-	const query = `SELECT EXISTS(SELECT 1 FROM pragma_table_info('reactions') WHERE name = 'paidStars' COLLATE NOCASE)`
-	err := db.QueryRow(query).Scan(&exists)
-	if err != nil || exists {
-		return err
-	}
-	_, err = db.Exec(`ALTER TABLE reactions ADD COLUMN paidStars INTEGER NOT NULL DEFAULT 0`)
-	return err
 }
 
 func SyncPeerReactions(botdb *sql.DB, old, new []Reaction) (err error) {

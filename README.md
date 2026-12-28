@@ -9,7 +9,7 @@ Reactor monitors chats with your Telegram account, tracks reactions and positive
 - Monitor any chat or channel for reactions
 - Forward messages with enough replies/reactions to your channel
 - Adapt thresholds per chat from recent message ratings
-- Reply with `/r` to see a recorded message's rating and threshold
+- Reply with `/r` to see a recorded message's rating and the minimum score for publication
 
 > Shared Telegram Stories are forwarded as Story references, so Telegram keeps their original authorship. They are not reposted as plain media because that would lose the Story's interactive elements.
 

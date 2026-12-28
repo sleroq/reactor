@@ -19,7 +19,6 @@ type VoterDay struct {
 	PosReactions      int            `json:"posReactions"`
 	CritiqueReactions int            `json:"critiqueReactions"`
 	SympathyReactions int            `json:"sympathyReactions"`
-	PaidStars         int            `json:"paidStars"`
 	PosReplies        int            `json:"posReplies"`
 	NegReplies        int            `json:"negReplies"`
 	PosScore          int            `json:"posScore"`
@@ -70,10 +69,7 @@ func (days voterDays) reaction(r db.Reaction, points int) {
 		day.SympathyReactions++
 	default:
 		day.PosReactions++
-		if !isPaid(r) {
-			day.PositiveEmojis[voterEmoji(r)]++
-		}
-		day.PaidStars += r.PaidStars
+		day.PositiveEmojis[voterEmoji(r)]++
 		day.PosScore += points
 	}
 }

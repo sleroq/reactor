@@ -56,7 +56,7 @@ func TestEvalFixturesAndHeuristicBaseline(t *testing.T) {
 	replies := loadFixtures[replyFixture](t, "eval_replies.json")
 	reactions := loadFixtures[reactionFixture](t, "eval_reactions.json")
 	contexts := loadFixtures[contextFixture](t, "eval_context_reactions.json")
-	if len(replies) < 40 || len(reactions) < 20 {
+	if len(replies) < 88 || len(reactions) < 20 {
 		t.Fatalf("unexpected fixture sizes: replies=%d reactions=%d", len(replies), len(reactions))
 	}
 
@@ -203,7 +203,7 @@ func evalReplies(t *testing.T, client *Client, replies []replyFixture) {
 	}
 
 	start := time.Now()
-	scores, err := client.ScoreReplies(t.Context(), inputs)
+	verdicts, err := client.ScoreReplies(t.Context(), inputs)
 	if err != nil {
 		t.Fatalf("ScoreReplies failed: %v", err)
 	}
@@ -211,7 +211,7 @@ func evalReplies(t *testing.T, client *Client, replies []replyFixture) {
 
 	var stats evalReplyStats
 	for _, tc := range replies {
-		stats.record(t, tc, scores[tc.ID])
+		stats.record(t, tc, verdicts[tc.ID])
 	}
 
 	posP, posR, posF1 := stats.pos.prf()
@@ -230,12 +230,12 @@ type evalReplyStats struct {
 	pos, neg                                    evalClassStats
 }
 
-func (s *evalReplyStats) record(t *testing.T, tc replyFixture, sc int) {
+func (s *evalReplyStats) record(t *testing.T, tc replyFixture, verdict ReplyVerdict) {
 	t.Helper()
 	pred := "none"
-	if sc > 0 {
+	if verdict.Score > 0 {
 		pred = "positive"
-	} else if sc < 0 {
+	} else if verdict.Score < 0 {
 		pred = "negative"
 	}
 
@@ -249,8 +249,8 @@ func (s *evalReplyStats) record(t *testing.T, tc replyFixture, sc int) {
 	if pred == tc.Expected {
 		s.correct++
 	} else {
-		t.Logf("MISS id=%d [%s] expected=%s got=%s (score=%d) reply=%q",
-			tc.ID, tc.Category, tc.Expected, pred, sc, tc.ReplyBody)
+		t.Logf("MISS id=%d [%s] expected=%s got=%s (verdict=%+v) reply=%q",
+			tc.ID, tc.Category, tc.Expected, pred, verdict, tc.ReplyBody)
 	}
 	if (tc.Expected == "positive" && pred == "negative") || (tc.Expected == "negative" && pred == "positive") {
 		s.flips++
