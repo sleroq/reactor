@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -53,9 +54,11 @@ func TestClassifierForwardCutoff(t *testing.T) {
 }
 
 type stubClassifier struct {
+	mu            sync.Mutex
 	model         string
 	verdicts      map[string]classifier.ReplyVerdict
 	rateLimit     *classifier.RateLimitError
+	rateLimitID   int
 	emojiScores   map[string]int
 	fail          bool
 	refuseID      int
@@ -68,16 +71,25 @@ type stubClassifier struct {
 func (s *stubClassifier) Model() string { return s.model }
 
 func (s *stubClassifier) ScoreReplies(_ context.Context, inputs []classifier.ReplyInput) (map[int]classifier.ReplyVerdict, error) {
+	s.mu.Lock()
 	s.replyCalls++
-	if s.rateLimit != nil {
-		return nil, s.rateLimit
+	rateLimit := s.rateLimit
+	rateLimitID := s.rateLimitID
+	fail := s.fail
+	refuseID := s.refuseID
+	s.mu.Unlock()
+	if rateLimit != nil && rateLimitID == 0 {
+		return nil, rateLimit
 	}
-	if s.fail {
+	if fail {
 		return nil, errors.New("api unavailable")
 	}
 	out := make(map[int]classifier.ReplyVerdict, len(inputs))
 	for _, in := range inputs {
-		if in.ID == s.refuseID {
+		if rateLimit != nil && in.ID == rateLimitID {
+			return nil, rateLimit
+		}
+		if in.ID == refuseID {
 			return nil, errors.Errorf("%w: no JSON", classifier.ErrInvalidResponse)
 		}
 		out[in.ID] = s.verdicts[in.ReplyBody]
@@ -240,7 +252,7 @@ func TestBackfillReplyPassIsolatesRefusal(t *testing.T) {
 	}, refuseID: 4}
 	m.classifier = stub
 	cursors := []int{0}
-	n, _ := m.backfillReplyPass(t.Context(), []int64{10}, cursors, &atomic.Bool{})
+	n, _ := m.backfillReplyPass(t.Context(), []int64{10}, cursors, 1, &atomic.Bool{})
 	if n != 5 || cursors[0] != 2 {
 		t.Fatalf("processed %d, cursor %d; want 5, 2", n, cursors[0])
 	}
@@ -344,7 +356,7 @@ func TestBackfillReplyPassRetriesOutage(t *testing.T) {
 	stub := &stubClassifier{fail: true}
 	m.classifier = stub
 	cursors := []int{7}
-	n, _ := m.backfillReplyPass(t.Context(), []int64{10}, cursors, &atomic.Bool{})
+	n, _ := m.backfillReplyPass(t.Context(), []int64{10}, cursors, 1, &atomic.Bool{})
 	if n != 0 || cursors[0] != 7 || stub.replyCalls != 1 {
 		t.Fatalf("processed %d, cursor %d, calls %d; want 0, 7, 1", n, cursors[0], stub.replyCalls)
 	}
@@ -384,5 +396,57 @@ func TestBackfillReplyBatchPersistsScoresAndFallbacks(t *testing.T) {
 		AND peakScore=60 AND lastScore=60 AND repliesPos=60 AND positiveReplies=5`).Scan(&count))
 	if count != 1 {
 		t.Fatal("backfill did not recompute the rated parent")
+	}
+}
+
+func TestBackfillReplyWavePartialRateLimit(t *testing.T) {
+	t.Chdir(t.TempDir())
+	m := newWatcher(t, &historyClient{})
+	_, err := db.SaveMessage(&tg.Message{ID: 1, Date: 100, FromID: &tg.PeerUser{UserID: 1}, Message: "pic"}, 10, m.db)
+	requireNoError(t, err)
+	for id := 2; id <= 7; id++ {
+		reply := &tg.Message{
+			ID: id, Date: 100 + id, FromID: &tg.PeerUser{UserID: int64(id)},
+			ReplyTo: &tg.MessageReplyHeader{ReplyToMsgID: 1}, Message: "ор",
+		}
+		_, err := db.SaveMessage(reply, 10, m.db)
+		requireNoError(t, err)
+	}
+	stub := &stubClassifier{
+		model:       "hy4-flash",
+		verdicts:    map[string]classifier.ReplyVerdict{"ор": {Score: 12, Label: "praise_strong", Confidence: "high"}},
+		rateLimit:   &classifier.RateLimitError{StatusCode: 429, RetryAfter: 20 * time.Second},
+		rateLimitID: 5, // chunks (newest-first, size 2): [7,6] ok, [5,4] 429, [3,2] ok
+	}
+	m.classifier = stub
+
+	n, next, err := m.backfillReplyWave(t.Context(), 10, 2, 3, 0)
+	var rl *classifier.RateLimitError
+	if !errors.As(err, &rl) || rl.RetryAfter != 20*time.Second {
+		t.Fatalf("expected rate limit error, got %v", err)
+	}
+	if n != 4 || next != 6 || stub.replyCalls != 3 {
+		t.Fatalf("wave saved %d, cursor %d, calls %d; want 4, 6, 3", n, next, stub.replyCalls)
+	}
+
+	// Next wave with cleared rate limit finishes the remaining [5,4] chunk cleanly.
+	stub.rateLimit = nil
+	n2, next2, err := m.backfillReplyWave(t.Context(), 10, 2, 2, next)
+	requireNoError(t, err)
+	if n2 != 2 || next2 != 4 {
+		t.Fatalf("second wave saved %d, cursor %d; want 2, 4", n2, next2)
+	}
+}
+
+func TestAdjustBackfillWorkers(t *testing.T) {
+	w, clean := adjustBackfillWorkers(4, 5, 0, 15*time.Second)
+	if w != 2 || clean != 0 {
+		t.Fatalf("backoff workers=%d clean=%d; want 2, 0", w, clean)
+	}
+	for range replyBackfillRampWaves {
+		w, clean = adjustBackfillWorkers(w, clean, 10, 0)
+	}
+	if w != 3 || clean != 0 {
+		t.Fatalf("ramped workers=%d clean=%d; want 3, 0", w, clean)
 	}
 }

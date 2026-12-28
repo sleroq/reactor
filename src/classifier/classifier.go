@@ -28,7 +28,7 @@ const (
 	DefaultSystemOneBaseURL = "https://opencode.ai/inference/go/systemone/v1"
 	DefaultModel            = "hy4-flash"
 	DefaultSessionID        = "ses_reactor"
-	DefaultBatchSize        = 10
+	DefaultBatchSize        = 20
 
 	CurrentReplyPromptVersion = 2
 
@@ -129,7 +129,7 @@ func New(cfg Config) (*Client, error) {
 	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 25 * time.Second}
+		httpClient = &http.Client{Timeout: 45 * time.Second}
 	}
 	return &Client{cfg: cfg, http: httpClient}, nil
 }

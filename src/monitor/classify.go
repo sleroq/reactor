@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -259,6 +260,8 @@ func (m Monitor) classifyBackfillLoop(ctx context.Context, ids []int64, liveLimi
 	var scored, remaining, processed int64
 	cursors := make([]int, len(ids))
 	complete := false
+	workers := replyBackfillMaxWorkers
+	cleanWaves := 0
 	for {
 		// Live scoring and history recovery can both change the backlog.
 		refresh := time.Since(lastRefresh) >= time.Minute || (!complete && remaining == 0)
@@ -284,8 +287,9 @@ func (m Monitor) classifyBackfillLoop(ctx context.Context, ids []int64, liveLimi
 		var n int64
 		var backoff time.Duration
 		if !complete {
-			n, backoff = m.backfillReplyPass(ctx, ids, cursors, liveLimited)
+			n, backoff = m.backfillReplyPass(ctx, ids, cursors, workers, liveLimited)
 		}
+		workers, cleanWaves = adjustBackfillWorkers(workers, cleanWaves, n, backoff)
 		processed += n
 		scored += n
 		remaining = max(0, remaining-n)
@@ -295,7 +299,26 @@ func (m Monitor) classifyBackfillLoop(ctx context.Context, ids []int64, liveLimi
 	}
 }
 
-const replyBatchInterval = 2 * time.Second
+const (
+	replyBatchInterval      = 250 * time.Millisecond
+	replyBackfillBatchSize  = classifier.DefaultBatchSize
+	replyBackfillMaxWorkers = 4
+	replyBackfillRampWaves  = 10
+)
+
+func adjustBackfillWorkers(workers, cleanWaves int, processed int64, backoff time.Duration) (int, int) {
+	if backoff > 0 {
+		return max(1, workers/2), 0
+	}
+	if processed == 0 {
+		return workers, cleanWaves
+	}
+	cleanWaves++
+	if cleanWaves >= replyBackfillRampWaves && workers < replyBackfillMaxWorkers {
+		return workers + 1, 0
+	}
+	return workers, cleanWaves
+}
 
 func replyBackfillDelay(n, remaining int64, backoff time.Duration) time.Duration {
 	switch {
@@ -344,7 +367,7 @@ func resetReplyCursors(cursors []int, remaining int64) {
 	}
 }
 
-func (m Monitor) backfillReplyPass(ctx context.Context, ids []int64, cursors []int, liveLimited *atomic.Bool) (int64, time.Duration) {
+func (m Monitor) backfillReplyPass(ctx context.Context, ids []int64, cursors []int, workers int, liveLimited *atomic.Bool) (int64, time.Duration) {
 	var processed int64
 	var nextBatch time.Time
 	for i, id := range ids {
@@ -354,21 +377,23 @@ func (m Monitor) backfillReplyPass(ctx context.Context, ids []int64, cursors []i
 		if waitReplyBackfill(ctx, time.Until(nextBatch)) != nil || liveLimited.Load() {
 			break
 		}
-		n, next, err := m.backfillReplyBatch(ctx, id, 10, cursors[i])
+		n, next, err := m.backfillReplyWave(ctx, id, replyBackfillBatchSize, workers, cursors[i])
+		if n > 0 {
+			processed += n
+			nextBatch = time.Now().Add(replyBatchInterval)
+		}
+		if next != 0 {
+			cursors[i] = next
+		}
 		if err != nil {
 			var rl *classifier.RateLimitError
 			if errors.As(err, &rl) {
 				delay := max(rl.RetryAfter, 15*time.Second)
-				m.logger.Warnw("reply backfill rate limited", "chat", id, "retry_after", delay, "error", err)
+				m.logger.Warnw("reply backfill rate limited", "chat", id, "workers", workers, "retry_after", delay, "error", err)
 				return processed, delay
 			}
 			m.logger.Warnw("reply score backfill batch failed", "chat", id, "error", err)
 			continue
-		}
-		cursors[i] = next
-		processed += n
-		if n > 0 {
-			nextBatch = time.Now().Add(replyBatchInterval)
 		}
 	}
 	return processed, 0
@@ -424,17 +449,93 @@ func (m Monitor) scoreReplyPairs(ctx context.Context, pairs []db.ReplyPair, time
 
 // A negative next cursor parks an exhausted chat until the next refresh.
 func (m Monitor) backfillReplyBatch(ctx context.Context, chatID int64, limit, beforeID int) (int64, int, error) {
-	pairs, err := db.UnscoredReplies(m.db, chatID, limit, beforeID, classifier.CurrentReplyPromptVersion)
+	return m.backfillReplyWave(ctx, chatID, limit, 1, beforeID)
+}
+
+type replyChunkResult struct {
+	rows []db.ReplyScore
+	err  error
+}
+
+func (m Monitor) backfillReplyWave(ctx context.Context, chatID int64, batchSize, workers, beforeID int) (int64, int, error) {
+	batchSize = max(batchSize, 1)
+	workers = max(workers, 1)
+	pairs, err := db.UnscoredReplies(m.db, chatID, batchSize*workers, beforeID, classifier.CurrentReplyPromptVersion)
 	if err != nil || len(pairs) == 0 {
 		return 0, -1, err
 	}
 
-	rows, err := m.scoreReplyPairs(ctx, pairs, 45*time.Second)
-	if err != nil {
-		return 0, 0, errors.Errorf("scoring backfill replies: %w", err)
+	chunks := slices.Collect(slices.Chunk(pairs, batchSize))
+	results := m.scoreReplyChunks(ctx, chunks)
+	rows, nextCursor, waveErr := collectWaveResults(chunks, results, beforeID)
+	if err := m.persistBackfillRows(chatID, rows); err != nil {
+		return 0, beforeID, err
+	}
+	if waveErr != nil {
+		return int64(len(rows)), nextCursor, errors.Errorf("scoring backfill replies: %w", waveErr)
+	}
+	return int64(len(rows)), nextCursor, nil
+}
+
+func (m Monitor) scoreReplyChunks(ctx context.Context, chunks [][]db.ReplyPair) []replyChunkResult {
+	results := make([]replyChunkResult, len(chunks))
+	if len(chunks) == 1 {
+		results[0].rows, results[0].err = m.scoreReplyPairs(ctx, chunks[0], 60*time.Second)
+		return results
+	}
+	var wg sync.WaitGroup
+	for i, chunk := range chunks {
+		wg.Go(func() {
+			results[i].rows, results[i].err = m.scoreReplyPairs(ctx, chunk, 60*time.Second)
+		})
+	}
+	wg.Wait()
+	return results
+}
+
+func collectWaveResults(chunks [][]db.ReplyPair, results []replyChunkResult, beforeID int) ([]db.ReplyScore, int, error) {
+	var rows []db.ReplyScore
+	var waveErr error
+	var rateLimit *classifier.RateLimitError
+	nextCursor := beforeID
+	contiguous := true
+	for i, res := range results {
+		if res.err != nil {
+			contiguous = false
+			rateLimit, waveErr = mergeWaveError(rateLimit, waveErr, res.err)
+			continue
+		}
+		rows = append(rows, res.rows...)
+		if contiguous {
+			nextCursor = chunks[i][len(chunks[i])-1].ReplyID
+		}
+	}
+	if rateLimit != nil {
+		waveErr = rateLimit
+	}
+	return rows, nextCursor, waveErr
+}
+
+func mergeWaveError(rateLimit *classifier.RateLimitError, waveErr, err error) (*classifier.RateLimitError, error) {
+	var rl *classifier.RateLimitError
+	if errors.As(err, &rl) {
+		if rateLimit == nil || rl.RetryAfter > rateLimit.RetryAfter {
+			return rl, waveErr
+		}
+		return rateLimit, waveErr
+	}
+	if waveErr == nil {
+		waveErr = err
+	}
+	return rateLimit, waveErr
+}
+
+func (m Monitor) persistBackfillRows(chatID int64, rows []db.ReplyScore) error {
+	if len(rows) == 0 {
+		return nil
 	}
 	if err := db.SaveReplyScores(m.db, rows); err != nil {
-		return 0, 0, err
+		return err
 	}
 	var parentIDs []int
 	for _, row := range rows {
@@ -445,5 +546,5 @@ func (m Monitor) backfillReplyBatch(ctx context.Context, chatID int64, limit, be
 	if err := m.RerateParents(chatID, parentIDs); err != nil {
 		m.logger.Warnw("rerating backfilled parents failed", "chat", chatID, "error", err)
 	}
-	return int64(len(rows)), pairs[len(pairs)-1].ReplyID, nil
+	return nil
 }
