@@ -15,13 +15,13 @@
     let
       buildReactor =
         pkgs:
-        pkgs.buildGoModule rec {
+        pkgs.buildGoModule {
           pname = "reactor";
           version = "0.1.0";
 
           src = ./.;
 
-          vendorHash = "sha256-PQ5H8vvEpTYwcZxViKr0ru0D/c+JzXsZG6PU8vscepA=";
+          vendorHash = "sha256-4fPuF9gyyct08G4JRC+v17Jij4qHuqYr1MWRqIkoS5M=";
 
           subPackages = [ "src" ];
 
@@ -180,7 +180,7 @@
           program = "${reactor}/bin/reactor";
         };
 
-        formatter = pkgs.nixpkgs-fmt;
+        formatter = pkgs.nixfmt;
       }
     );
 }
